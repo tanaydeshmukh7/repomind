@@ -1,6 +1,7 @@
 import type {
   AnalyzeRepoResponse,
   BlackboardActivityResponse,
+  BlackboardInitResponse,
   BlackboardStatusResponse,
   BlackboardSyncResponse,
   BugScanResponse,
@@ -129,9 +130,22 @@ export const api = {
     return request<BlackboardActivityResponse>(`/api/blackboard/activity?${params.toString()}`);
   },
 
-  syncBlackboard: (blackboardId?: string) =>
+  initializeBlackboard: (payload?: { task?: string; blackboard_id?: string }) =>
+    request<BlackboardInitResponse>('/api/blackboard/initialize', {
+      method: 'POST',
+      body: JSON.stringify({
+        confirm: true,
+        task: payload?.task || 'RepoMind — Local Repository Intelligence Blackboard',
+        ...(payload?.blackboard_id ? { blackboard_id: payload.blackboard_id } : {}),
+      }),
+    }),
+
+  syncBlackboard: (blackboardId?: string, retargetToActive = false) =>
     request<BlackboardSyncResponse>('/api/blackboard/sync', {
       method: 'POST',
-      body: JSON.stringify(blackboardId ? { blackboard_id: blackboardId } : {}),
+      body: JSON.stringify({
+        ...(blackboardId ? { blackboard_id: blackboardId } : {}),
+        retarget_to_active: retargetToActive,
+      }),
     }),
 };

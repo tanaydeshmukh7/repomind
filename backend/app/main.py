@@ -81,6 +81,13 @@ app.add_middleware(
 
 class BlackboardSyncRequest(BaseModel):
     blackboard_id: Optional[str] = None
+    retarget_to_active: bool = False
+
+
+class BlackboardInitializeRequest(BaseModel):
+    confirm: bool = False
+    task: str = "RepoMind — Local Repository Intelligence Blackboard"
+    blackboard_id: Optional[str] = None
 
 github = GitHubClient()
 research_agent = RepositoryResearchAgent()
@@ -366,11 +373,29 @@ async def get_blackboard_activity(
     return get_blackboard_service().get_activity(limit=limit)
 
 
+@app.post("/api/blackboard/initialize")
+async def initialize_blackboard(payload: BlackboardInitializeRequest) -> Dict[str, Any]:
+    """Explicit user-confirmed initialization of the target Blackboard MCP board."""
+    if not payload.confirm:
+        raise HTTPException(
+            status_code=400,
+            detail="Explicit confirmation (confirm=true) is required to initialize a Blackboard.",
+        )
+    return await get_blackboard_service().initialize_blackboard(
+        task=payload.task,
+        blackboard_id=payload.blackboard_id,
+    )
+
+
 @app.post("/api/blackboard/sync")
 async def sync_blackboard(payload: Optional[BlackboardSyncRequest] = None) -> Dict[str, Any]:
     """Invoke SyncManager.flush_pending() and return the real synchronization outcome."""
     bb_id = payload.blackboard_id if payload else None
-    return await get_blackboard_service().trigger_sync(blackboard_id=bb_id)
+    retarget = payload.retarget_to_active if payload else False
+    return await get_blackboard_service().trigger_sync(
+        blackboard_id=bb_id,
+        retarget_to_active=retarget,
+    )
 
 
 @app.get("/api/irys/status")

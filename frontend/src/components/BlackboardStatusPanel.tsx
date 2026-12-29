@@ -13,6 +13,7 @@ import {
 import { api } from '../services/api';
 import type {
   BlackboardActivityResponse,
+  BlackboardInitResponse,
   BlackboardStatusResponse,
   BlackboardSyncResponse,
 } from '../types';
@@ -57,8 +58,10 @@ export function BlackboardStatusPanel() {
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  const [initializing, setInitializing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [syncResult, setSyncResult] = useState<BlackboardSyncResponse | null>(null);
+  const [initResult, setInitResult] = useState<BlackboardInitResponse | null>(null);
   const [activeTab, setActiveTab] = useState<'executions' | 'sync_logs'>('executions');
 
   const loadAll = useCallback(async (isInitial = false) => {
@@ -100,14 +103,35 @@ export function BlackboardStatusPanel() {
     }
   };
 
+  const handleInitialize = async () => {
+    setInitializing(true);
+    setError(null);
+    setInitResult(null);
+    try {
+      const res = await api.initializeBlackboard({
+        blackboard_id: bbStatus?.active_blackboard_id || undefined,
+      });
+      setInitResult(res);
+      await handleProbeMcp();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Blackboard initialization failed.');
+    } finally {
+      setInitializing(false);
+    }
+  };
+
   const handleSync = async () => {
     setSyncing(true);
     setError(null);
     setSyncResult(null);
     try {
-      const res = await api.syncBlackboard(bbStatus?.active_blackboard_id || undefined);
+      const hasVerifiedBoard = bbStatus?.remote_board?.exists === true && Boolean(bbStatus?.active_blackboard_id);
+      const res = await api.syncBlackboard(
+        bbStatus?.active_blackboard_id || undefined,
+        hasVerifiedBoard
+      );
       setSyncResult(res);
-      await loadAll(false);
+      await handleProbeMcp();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Blackboard sync failed.');
     } finally {
@@ -135,9 +159,18 @@ export function BlackboardStatusPanel() {
           subtitle="Three separate integrations: Blackboard MCP · Supabase Persistence · Hosted Irys AI Inference"
           action={
             <div className="flex flex-wrap items-center gap-2">
-              <Button variant="secondary" size="sm" onClick={handleProbeMcp} disabled={refreshing || loading}>
+              <Button variant="secondary" size="sm" onClick={handleProbeMcp} disabled={refreshing || loading || initializing}>
                 <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`} />
                 Refresh &amp; Probe
+              </Button>
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={handleInitialize}
+                disabled={initializing || loading || !bbStatus || bbStatus.remote_board?.exists === true}
+              >
+                {initializing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Layers className="h-3.5 w-3.5" />}
+                Initialize Board
               </Button>
               <Button variant="primary" size="sm" onClick={handleSync} disabled={syncing || loading || !bbStatus}>
                 {syncing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Clock className="h-3.5 w-3.5" />}
@@ -177,6 +210,21 @@ export function BlackboardStatusPanel() {
                   <div className="mt-1 font-mono text-xs text-[#e6edf3]">
                     {bbStatus.active_blackboard_id || 'Unset'}
                   </div>
+                  {bbStatus.remote_board && (
+                    <div className="mt-1">
+                      <Badge
+                        tone={
+                          bbStatus.remote_board.status === 'exists'
+                            ? 'success'
+                            : bbStatus.remote_board.status === 'missing' || bbStatus.remote_board.status === 'pending_remote_transport'
+                              ? 'warning'
+                              : 'default'
+                        }
+                      >
+                        {bbStatus.remote_board.status.replace(/_/g, ' ')}
+                      </Badge>
+                    </div>
+                  )}
                 </div>
                 <div className="rounded-md border border-[#30363d] bg-[#0d1117] p-3">
                   <div className="text-[11px] text-[#8b949e]">Last Successful Sync</div>
@@ -242,7 +290,13 @@ export function BlackboardStatusPanel() {
               </div>
 
               {/* Real metrics only (— when unavailable) */}
-              <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
+                <div className="rounded-md border border-[#21262d] bg-[#0d1117] px-3 py-2.5">
+                  <div className="text-[11px] text-[#8b949e]">Documents</div>
+                  <div className="mt-0.5 font-mono text-sm font-semibold text-[#e6edf3]">
+                    {metricValue(bbStatus.metrics.documents_count)}
+                  </div>
+                </div>
                 <div className="rounded-md border border-[#21262d] bg-[#0d1117] px-3 py-2.5">
                   <div className="text-[11px] text-[#8b949e]">Persisted Entries</div>
                   <div className="mt-0.5 font-mono text-sm font-semibold text-[#e6edf3]">
@@ -279,6 +333,22 @@ export function BlackboardStatusPanel() {
                   {bbStatus.security.multi_tenant_isolated ? 'Multi-tenant' : 'Not multi-tenant isolated'}
                 </Badge>
               </div>
+
+              {initResult && (
+                <div className="flex flex-wrap items-center gap-2 rounded-md border border-[#30363d] bg-[#0d1117] px-3 py-2 text-[11px] text-[#c9d1d9]">
+                  {initResult.verified ? (
+                    <CheckCircle2 className="h-3.5 w-3.5 text-[#3fb950]" />
+                  ) : (
+                    <TriangleAlert className="h-3.5 w-3.5 text-[#e3b341]" />
+                  )}
+                  <span>
+                    Init result: <strong>{initResult.status.replace(/_/g, ' ')}</strong>
+                    {initResult.blackboard_id ? ` · board ${initResult.blackboard_id}` : ''}
+                    {initResult.verified ? ' (verified)' : ''}
+                    {initResult.error ? ` — ${initResult.error}` : ''}
+                  </span>
+                </div>
+              )}
 
               {syncResult && (
                 <div className="flex flex-wrap items-center gap-2 rounded-md border border-[#30363d] bg-[#0d1117] px-3 py-2 text-[11px] text-[#c9d1d9]">

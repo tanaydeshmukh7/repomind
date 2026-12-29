@@ -83,6 +83,7 @@ class StdioMcpTransport:
         self.backoff_seconds = max(0.05, backoff_seconds)
 
         self._proc: Optional[asyncio.subprocess.Process] = None
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._stderr_lines: Deque[str] = deque(maxlen=50)
         self._stderr_task: Optional[asyncio.Task[None]] = None
         self._req_id: int = 0
@@ -205,8 +206,20 @@ class StdioMcpTransport:
         return await self._read_response(req_id)
 
     async def start(self) -> None:
+        current_loop = asyncio.get_running_loop()
+        if self._loop is not None and self._loop is not current_loop:
+            # Subprocess pipes cannot cross closed/different event loops — recreate cleanly
+            self._proc = None
+            self._stderr_task = None
+            self._initialized = False
+            self._lock = asyncio.Lock()
         async with self._lock:
-            if self._initialized and self._proc is not None and self._proc.returncode is None:
+            if (
+                self._initialized
+                and self._proc is not None
+                and self._proc.returncode is None
+                and self._loop is current_loop
+            ):
                 return
             last_err: Optional[BlackboardError] = None
             attempts = self.max_retries + 1
@@ -216,6 +229,7 @@ class StdioMcpTransport:
                     cmd = self._resolve_command()
                     if self.cwd is not None:
                         self.cwd.mkdir(parents=True, exist_ok=True)
+                    self._loop = current_loop
                     self._proc = await asyncio.create_subprocess_exec(
                         cmd,
                         *self.args,

@@ -111,7 +111,7 @@ class BlackboardService:
         except BlackboardError:
             await self._ensure_local_bb(bb_id, f"RepoMind analysis: {repo_key}")
 
-        remote_id = _safe_blackboard_id(settings.blackboard_default_id)
+        remote_id = _safe_blackboard_id(settings.blackboard_default_id) or self.sync_manager.active_blackboard_id
         return AgentBlackboardBridge(
             blackboard_id=bb_id,
             adapter=self.local,
@@ -169,31 +169,54 @@ class BlackboardService:
 
         # Real metrics only when backed by actual state — never fabricated
         persisted_entries: Optional[int] = None
+        documents_count: Optional[int] = None
         open_signals: Optional[int] = None
         disputed_entries: Optional[int] = None
+        remote_exists: Optional[bool] = None
+        remote_board_status = "unknown"
         recent_errors: List[str] = []
 
-        if active_bb_id:
-            # Prefer local unified state if present (fast, non-destructive)
+        if settings.repo_mind_mode == "deployed" and not settings.blackboard_remote_transport_url.strip():
+            remote_board_status = "pending_remote_transport"
+
+        if mcp_health is not None and mcp_health.connected and self.mcp is not None:
             try:
-                bb_local = await self.local.get_state(active_bb_id, max_entries=500)
-                if bb_local.adapter != "local_legacy_readonly":
-                    persisted_entries = int(bb_local.summary.get("entries_total", len(bb_local.entries)))
-                    open_signals = int(bb_local.summary.get("signals_open", len(bb_local.signals)))
-                    disputed_entries = int(bb_local.summary.get("entries_disputed", 0))
-            except BlackboardError:
-                pass
-            # If local doesn't have it and MCP is actually connected, query read-only
-            if persisted_entries is None and mcp_health is not None and mcp_health.connected and self.mcp is not None:
+                listed = await self.mcp.list_blackboards()
+                if active_bb_id:
+                    remote_exists = any(item.blackboard_id == active_bb_id for item in listed)
+                    remote_board_status = "exists" if remote_exists else "missing"
+                else:
+                    remote_exists = False
+                    remote_board_status = "not_initialized"
+            except BlackboardError as exc:
+                err = sanitize_public_text(exc.message)
+                if err:
+                    recent_errors.append(err)
+
+        if active_bb_id:
+            # Prefer verified remote state when MCP is connected and board exists
+            if remote_exists is True and self.mcp is not None:
                 try:
                     bb_remote = await self.mcp.get_state(active_bb_id, max_entries=500)
                     persisted_entries = int(bb_remote.summary.get("entries_total", len(bb_remote.entries)))
+                    documents_count = int(bb_remote.summary.get("documents_total", len(bb_remote.documents)))
                     open_signals = int(bb_remote.summary.get("signals_open", len(bb_remote.signals)))
                     disputed_entries = int(bb_remote.summary.get("entries_disputed", 0))
                 except BlackboardError as exc:
                     err = sanitize_public_text(exc.message)
                     if err:
                         recent_errors.append(err)
+            # Fall back to local unified state if remote wasn't probed/available
+            if persisted_entries is None:
+                try:
+                    bb_local = await self.local.get_state(active_bb_id, max_entries=500)
+                    if bb_local.adapter != "local_legacy_readonly":
+                        persisted_entries = int(bb_local.summary.get("entries_total", len(bb_local.entries)))
+                        documents_count = int(bb_local.summary.get("documents_total", len(bb_local.documents)))
+                        open_signals = int(bb_local.summary.get("signals_open", len(bb_local.signals)))
+                        disputed_entries = int(bb_local.summary.get("entries_disputed", 0))
+                except BlackboardError:
+                    pass
 
         if sync_st.last_error:
             err = sanitize_public_text(sync_st.last_error)
@@ -241,9 +264,15 @@ class BlackboardService:
             },
             "metrics": {
                 "persisted_entries": persisted_entries,
+                "documents_count": documents_count,
                 "open_signals": open_signals,
                 "disputed_entries": disputed_entries,
                 "pending_sync_ops": sync_st.pending_ops,
+            },
+            "remote_board": {
+                "configured_id": active_bb_id,
+                "exists": remote_exists,
+                "status": remote_board_status,
             },
             "recent_errors": recent_errors[:5],
             "security": {
@@ -282,13 +311,129 @@ class BlackboardService:
             "pending_sync_ops": sync_st.pending_ops,
         }
 
-    async def trigger_sync(self, *, blackboard_id: Optional[str] = None) -> Dict[str, Any]:
+    async def initialize_blackboard(
+        self,
+        *,
+        task: str = "RepoMind — Local Repository Intelligence Blackboard",
+        blackboard_id: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Explicit user-triggered initialization for the configured Blackboard MCP target.
+        - Never called automatically during status probes or sync operations.
+        - Checks MCP health and required tools (`bb_list`, `bb_create`, `bb_get_state`).
+        - Reuses existing board without modifying it if found; creates via `bb_create` only when absent.
+        - Verifies created board via `bb_list` + `bb_get_state` before persisting its ID as active.
+        """
+        settings = get_settings()
+        if self.mcp is None:
+            return {
+                "status": "disabled",
+                "blackboard_id": None,
+                "verified": False,
+                "existed": False,
+                "error": "Blackboard MCP adapter is disabled (BLACKBOARD_MCP_ENABLED=false).",
+            }
+        health = await self.mcp.health()
+        if not health.connected:
+            return {
+                "status": health.deployment_status if health.deployment_status == "pending_remote_transport" else "disconnected",
+                "blackboard_id": None,
+                "verified": False,
+                "existed": False,
+                "error": sanitize_public_text(health.error) or "Blackboard MCP is not connected.",
+            }
+        tools = set(health.details.get("tools") or [])
+        required = {"bb_list", "bb_create", "bb_get_state"}
+        missing_tools = sorted(required - tools)
+        if missing_tools:
+            return {
+                "status": "failed",
+                "blackboard_id": None,
+                "verified": False,
+                "existed": False,
+                "error": f"Required MCP tools missing: {', '.join(missing_tools)}.",
+            }
+
+        target_id = _safe_blackboard_id(blackboard_id) or _safe_blackboard_id(settings.blackboard_default_id) or self.sync_manager.active_blackboard_id
+        try:
+            listed = await self.mcp.list_blackboards()
+            if target_id and any(item.blackboard_id == target_id for item in listed):
+                state = await self.mcp.get_state(target_id, max_entries=100)
+                self.sync_manager.active_blackboard_id = target_id
+                self.registry.active_blackboard_id = target_id
+                self.sync_manager._persist_state()
+                return {
+                    "status": "already_exists",
+                    "blackboard_id": target_id,
+                    "verified": True,
+                    "existed": True,
+                    "documents_count": int(state.summary.get("documents_total", len(state.documents))),
+                    "entries_count": int(state.summary.get("entries_total", len(state.entries))),
+                    "signals_count": int(state.summary.get("signals_open", len(state.signals))),
+                    "error": None,
+                }
+
+            meta_payload = dict(metadata or {})
+            meta_payload.setdefault("project", "RepoMind")
+            meta_payload.setdefault("mode", settings.repo_mind_mode)
+            meta_payload.setdefault("initialized_by", "explicit_user_action")
+            created = await self.mcp.create_blackboard(task.strip() or "RepoMind Blackboard", metadata=meta_payload)
+            new_id = created.id
+
+            # Verify through BOTH bb_list and bb_get_state before persisting as active target
+            listed_after = await self.mcp.list_blackboards()
+            state_after = await self.mcp.get_state(new_id, max_entries=100)
+            in_list = any(item.blackboard_id == new_id for item in listed_after)
+            if not in_list or state_after.id != new_id:
+                return {
+                    "status": "failed",
+                    "blackboard_id": new_id,
+                    "verified": False,
+                    "existed": False,
+                    "error": f"Created board '{new_id}' could not be verified via bb_list/bb_get_state.",
+                }
+
+            self.sync_manager.active_blackboard_id = new_id
+            self.registry.active_blackboard_id = new_id
+            self.sync_manager._log("info", "blackboard_initialized", new_id, f"Initialized and verified MCP blackboard '{new_id}'.")
+            self.sync_manager._persist_state()
+            return {
+                "status": "created",
+                "blackboard_id": new_id,
+                "verified": True,
+                "existed": False,
+                "documents_count": int(state_after.summary.get("documents_total", len(state_after.documents))),
+                "entries_count": int(state_after.summary.get("entries_total", len(state_after.entries))),
+                "signals_count": int(state_after.summary.get("signals_open", len(state_after.signals))),
+                "error": None,
+            }
+        except BlackboardError as exc:
+            return {
+                "status": "failed",
+                "blackboard_id": target_id,
+                "verified": False,
+                "existed": False,
+                "error": sanitize_public_text(exc.message),
+            }
+
+    async def trigger_sync(
+        self,
+        *,
+        blackboard_id: Optional[str] = None,
+        retarget_to_active: bool = False,
+    ) -> Dict[str, Any]:
+        retarget_id: Optional[str] = None
         if blackboard_id is not None:
             safe_id = _safe_blackboard_id(blackboard_id)
             if not safe_id:
                 raise BlackboardError("Invalid blackboard_id format.", code="invalid_id")
             self.sync_manager.active_blackboard_id = safe_id
-        outcome = await self.sync_manager.flush_pending()
+            if retarget_to_active:
+                retarget_id = safe_id
+        elif retarget_to_active and self.sync_manager.active_blackboard_id:
+            retarget_id = self.sync_manager.active_blackboard_id
+        outcome = await self.sync_manager.flush_pending(retarget_blackboard_id=retarget_id)
         sync_st = self.sync_manager.get_status()
         return {
             "status": outcome.status,

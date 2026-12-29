@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import uuid
@@ -45,16 +46,33 @@ def _parse_iso(ts: Optional[str]) -> Optional[datetime]:
 
 
 def entry_fingerprint(entry: Entry) -> str:
-    """Compute canonical deduplication fingerprint matching EntryInput.content_fingerprint()."""
-    if entry.content_hash:
-        return entry.content_hash
-    reconstructed = EntryInput(
-        type=entry.type,
-        content=entry.content,
-        source=entry.source,
-        external_id=entry.external_id,
+    """
+    Compute canonical cross-boundary deduplication fingerprint over fields preserved
+    verbatim by @iqidis/blackboard-mcp (`type` and normalized `content`).
+    Note: @iqidis/blackboard-mcp strips `source_file`, `source_sha`, `external_id`,
+    and `content_hash`, so comparing those fields against remote MCP entries causes
+    false verification failures and duplicate replays.
+    """
+    norm = json.dumps(
+        {
+            "type": entry.type,
+            "content": " ".join(entry.content.strip().lower().split()),
+        },
+        sort_keys=True,
     )
-    return reconstructed.content_fingerprint()
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
+
+
+def input_portable_fingerprint(item: EntryInput) -> str:
+    """Match `entry_fingerprint()` for outbound EntryInput candidates."""
+    norm = json.dumps(
+        {
+            "type": item.type,
+            "content": " ".join(item.content.strip().lower().split()),
+        },
+        sort_keys=True,
+    )
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
 
 
 def entry_logical_key(
@@ -274,7 +292,7 @@ class SyncManager:
         conflicts: List[SyncConflict] = []
 
         for item in candidates:
-            fp = item.content_fingerprint()
+            fp = input_portable_fingerprint(item)
             if fp in remote_hashes:
                 skipped += 1
                 continue
@@ -420,12 +438,24 @@ class SyncManager:
                 await self._call_with_retry(
                     lambda: self.remote.add_entries(target_bb, to_push, worker_id=worker_id)
                 )
+                # Verify remote state contains pushed fingerprints before acknowledging sync
+                verify_state = await self._call_with_retry(
+                    lambda: self.remote.get_state(target_bb, entry_status="active,disputed,superseded", max_entries=500)
+                )
+                verified_hashes = {entry_fingerprint(e) for e in verify_state.entries}
+                missing = [e for e in to_push if input_portable_fingerprint(e) not in verified_hashes]
+                if missing:
+                    raise BlackboardError(
+                        f"Remote verification failed: {len(missing)}/{len(to_push)} pushed entry/entries not confirmed in remote state.",
+                        code="verification_failed",
+                        retryable=False,
+                    )
                 pushed = len(to_push)
                 self.synced_ops += 1
                 self.last_sync_at = utc_now_iso()
                 self.last_error = None
                 self.active_blackboard_id = target_bb
-                logs.append(self._log("info", "entries_synced", target_bb, f"Synced {pushed} entry/entries; skipped {local_skipped + remote_skipped} duplicate(s)."))
+                logs.append(self._log("info", "entries_synced", target_bb, f"Verified {pushed} entry/entries remotely; skipped {local_skipped + remote_skipped} duplicate(s)."))
             else:
                 self.last_sync_at = utc_now_iso()
                 logs.append(self._log("info", "entries_noop", target_bb, f"No new entries to push ({local_skipped + remote_skipped} duplicate(s), {len(conflicts)} conflict(s))."))
@@ -528,8 +558,13 @@ class SyncManager:
             logs.append(self._log("warning", "signal_queued_offline", target_bb, msg))
             return SyncOutcome(status=status, failed_ops=1, error=msg, remaining_pending=len(self._queue), logs=logs)
 
-    async def flush_pending(self) -> SyncOutcome:
-        """Drain queued offline operations safely with deduplication & partial-failure handling."""
+    async def flush_pending(self, *, retarget_blackboard_id: Optional[str] = None) -> SyncOutcome:
+        """
+        Drain queued offline operations safely with client-side deduplication,
+        remote read-back verification before acknowledging, and partial-failure handling.
+        If `retarget_blackboard_id` is explicitly supplied, ops are replayed against
+        that verified board while preserving op_id, provenance, confidence, and fingerprints.
+        """
         if self.remote is None:
             return SyncOutcome(status="local_only", remaining_pending=len(self._queue))
         if not self._queue:
@@ -545,25 +580,36 @@ class SyncManager:
         logs: List[SyncLogEntry] = []
 
         for item in self._queue:
+            target_bb = retarget_blackboard_id or item.blackboard_id
             try:
                 if item.operation == "add_document":
-                    state = await self._call_with_retry(lambda: self.remote.get_state(item.blackboard_id, max_entries=200))
-                    if any(d.name == item.payload.get("name") for d in state.documents):
+                    doc_name = str(item.payload.get("name", ""))
+                    state = await self._call_with_retry(lambda: self.remote.get_state(target_bb, max_entries=200))
+                    if any(d.name == doc_name for d in state.documents):
                         skipped_dups += 1
+                        logs.append(self._log("info", "flush_op_dedup", target_bb, f"add_document ({item.op_id}): '{doc_name}' already present."))
                     else:
                         await self._call_with_retry(
                             lambda: self.remote.add_document(
-                                item.blackboard_id,
-                                str(item.payload.get("name", "")),
+                                target_bb,
+                                doc_name,
                                 str(item.payload.get("text", "")),
                                 sections=item.payload.get("sections") or None,
                             )
                         )
+                        verify = await self._call_with_retry(lambda: self.remote.get_state(target_bb, max_entries=200))
+                        if not any(d.name == doc_name for d in verify.documents):
+                            raise BlackboardError(
+                                f"Remote verification failed: document '{doc_name}' not found after write.",
+                                code="verification_failed",
+                                retryable=False,
+                            )
                         self.synced_ops += 1
+                        logs.append(self._log("info", "flush_op_verified", target_bb, f"add_document ({item.op_id}): verified '{doc_name}'."))
                 elif item.operation == "add_entries":
                     parsed = [EntryInput.model_validate(e) for e in item.payload.get("entries", [])]
                     state = await self._call_with_retry(
-                        lambda: self.remote.get_state(item.blackboard_id, entry_status="active,disputed,superseded", max_entries=500)
+                        lambda: self.remote.get_state(target_bb, entry_status="active,disputed,superseded", max_entries=500)
                     )
                     to_push, sk, conflicts = self._filter_entries_for_remote(parsed, state, local_updated_at=item.created_at)
                     skipped_dups += sk
@@ -572,23 +618,51 @@ class SyncManager:
                         self._conflicts.extend(conflicts)
                     if to_push:
                         await self._call_with_retry(
-                            lambda: self.remote.add_entries(item.blackboard_id, to_push, worker_id=item.worker_id)
+                            lambda: self.remote.add_entries(target_bb, to_push, worker_id=item.worker_id)
                         )
+                        verify = await self._call_with_retry(
+                            lambda: self.remote.get_state(target_bb, entry_status="active,disputed,superseded", max_entries=500)
+                        )
+                        verified_hashes = {entry_fingerprint(e) for e in verify.entries}
+                        missing = [e for e in to_push if input_portable_fingerprint(e) not in verified_hashes]
+                        if missing:
+                            raise BlackboardError(
+                                f"Remote verification failed: {len(missing)}/{len(to_push)} entry/entries missing after write.",
+                                code="verification_failed",
+                                retryable=False,
+                            )
                         synced_entries += len(to_push)
                         self.synced_ops += 1
+                        logs.append(self._log("info", "flush_op_verified", target_bb, f"add_entries ({item.op_id}): verified {len(to_push)} entry/entries."))
+                    elif conflicts:
+                        # Keep conflicted ops queued for explicit human resolution — never discard silently
+                        remaining.append(item)
+                        logs.append(self._log("warning", "flush_op_conflict", target_bb, f"add_entries ({item.op_id}): retained due to {len(conflicts)} conflict(s)."))
+                        continue
+                    else:
+                        logs.append(self._log("info", "flush_op_dedup", target_bb, f"add_entries ({item.op_id}): all {sk} entry/entries already present."))
                 elif item.operation == "add_signal":
+                    sig_content = str(item.payload["content"])
                     res = await self._call_with_retry(
                         lambda: self.remote.add_signal(
-                            item.blackboard_id,
+                            target_bb,
                             item.payload["signal_type"],
-                            item.payload["content"],
+                            sig_content,
                             priority=item.payload.get("priority", "medium"),
                             origin_entry=item.payload.get("origin_entry"),
                         )
                     )
+                    verify = await self._call_with_retry(lambda: self.remote.get_state(target_bb, max_entries=200))
+                    if not any(s.content.strip().lower() == sig_content.strip().lower() for s in verify.signals):
+                        raise BlackboardError(
+                            f"Remote verification failed: signal not found in open signals after write.",
+                            code="verification_failed",
+                            retryable=False,
+                        )
                     if res.deduped:
                         skipped_dups += 1
                     self.synced_ops += 1
+                    logs.append(self._log("info", "flush_op_verified", target_bb, f"add_signal ({item.op_id}): verified (deduped={res.deduped})."))
             except BlackboardError as exc:
                 item.attempts += 1
                 item.last_error = scrub_sensitive(exc.message)
@@ -598,7 +672,7 @@ class SyncManager:
                 last_err = item.last_error
                 if exc.code == "pending_remote_transport":
                     saw_pending_transport = True
-                logs.append(self._log("warning", "flush_op_failed", item.blackboard_id, f"{item.operation} ({item.op_id}): {item.last_error}"))
+                logs.append(self._log("warning", "flush_op_failed", target_bb, f"{item.operation} ({item.op_id}): {item.last_error}"))
 
         self._queue = remaining
         if failed_ops == 0:
@@ -607,7 +681,7 @@ class SyncManager:
             status: Literal["synced", "partial", "local_only", "pending_remote_transport", "failed"] = (
                 "partial" if all_conflicts else "synced"
             )
-            logs.append(self._log("info", "flush_completed", self.active_blackboard_id, f"Flushed queue; synced={synced_entries}, dedup={skipped_dups}."))
+            logs.append(self._log("info", "flush_completed", retarget_blackboard_id or self.active_blackboard_id, f"Flushed queue; synced={synced_entries}, dedup={skipped_dups}, conflicts={len(all_conflicts)}."))
         elif saw_pending_transport:
             self.last_error = last_err
             status = "pending_remote_transport"

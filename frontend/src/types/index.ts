@@ -404,9 +404,15 @@ export interface BlackboardStatusResponse {
   };
   metrics: {
     persisted_entries: number | null;
+    documents_count?: number | null;
     open_signals: number | null;
     disputed_entries: number | null;
     pending_sync_ops: number;
+  };
+  remote_board?: {
+    configured_id: string | null;
+    exists: boolean | null;
+    status: string;
   };
   recent_errors: string[];
   security: {
@@ -436,4 +442,15 @@ export interface BlackboardSyncResponse {
   remaining_pending: number;
   error: string | null;
   sync_status: BlackboardStatusResponse['sync'];
+}
+
+export interface BlackboardInitResponse {
+  status: string;
+  blackboard_id: string | null;
+  verified: boolean;
+  existed: boolean;
+  documents_count?: number;
+  entries_count?: number;
+  signals_count?: number;
+  error: string | null;
 }
