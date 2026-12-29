@@ -1,0 +1,409 @@
+from __future__ import annotations
+
+import asyncio
+import time
+from typing import Any, Dict, List, Optional
+
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+
+from app.agents.blackboard import SwarmBlackboard
+from app.agents.swarm import (
+    BugDetectionAgent,
+    CodeAnalysisAgent,
+    ContributionRecommendationAgent,
+    RepositoryResearchAgent,
+    ResponseSynthesisAgent,
+)
+from app.ai import LocalHeuristicProvider, get_integration_status
+from app.analyzer import select_relevant_files
+from app.config import get_settings
+from app.github import GitHubClient, GitHubError, canonical_repo_key, parse_github_url
+from app.irys_adapter import (
+    DedicatedIrysAdapter,
+    compute_response_quality_score,
+    compute_source_accuracy,
+)
+from app.schemas.models import (
+    AnalyzeRepoRequest,
+    AnalyzeRepoResponse,
+    BugFinding,
+    BugScanRequest,
+    BugScanResponse,
+    ChatRequest,
+    ChatResponse,
+    CompareRequest,
+    CompareResponse,
+    ContributionsResponse,
+    ExplainRequest,
+    ExplainResponse,
+    FileContentResponse,
+    IntegrationStatus,
+    ProviderComparisonEntry,
+    TokenUsageSchema,
+)
+
+settings = get_settings()
+
+app = FastAPI(
+    title=settings.app_name,
+    version=settings.app_version,
+    description="AI-powered GitHub repository intelligence backend with a Stateful Swarm Blackboard architecture.",
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.cors_origins,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+github = GitHubClient()
+research_agent = RepositoryResearchAgent()
+analysis_agent = CodeAnalysisAgent()
+bug_agent = BugDetectionAgent()
+contribution_agent = ContributionRecommendationAgent()
+synthesis_agent = ResponseSynthesisAgent()
+
+
+@app.exception_handler(GitHubError)
+async def github_error_handler(_, exc: GitHubError) -> JSONResponse:
+    return JSONResponse(status_code=exc.status_code, content={"detail": exc.message})
+
+
+@app.get("/api/health")
+async def health() -> Dict[str, Any]:
+    status = get_integration_status()
+    return {
+        "status": "ok",
+        "service": settings.app_name,
+        "version": settings.app_version,
+        "provider": status.active_provider,
+        "state_backend": status.state_backend,
+    }
+
+
+@app.get("/api/integrations/status", response_model=IntegrationStatus)
+async def integrations_status() -> IntegrationStatus:
+    return get_integration_status()
+
+
+@app.post("/api/repos/analyze", response_model=AnalyzeRepoResponse)
+async def analyze_repository(payload: AnalyzeRepoRequest) -> AnalyzeRepoResponse:
+    owner, repo = parse_github_url(payload.url)
+    repo_key = canonical_repo_key(owner, repo)
+
+    if payload.force_refresh:
+        github.clear_repo_cache(repo_key)
+
+    metadata = await github.fetch_metadata(owner, repo, force_refresh=payload.force_refresh)
+    readme_task = github.fetch_readme(owner, repo, force_refresh=payload.force_refresh)
+    tree_task = github.fetch_tree(owner, repo, metadata.default_branch, force_refresh=payload.force_refresh)
+    readme, (tree, truncated) = await asyncio.gather(readme_task, tree_task)
+
+    bb = SwarmBlackboard(repo_key)
+    bb.next_iteration()
+    stats, architecture, brief, provider_used, fallback_reason = await research_agent.run(bb, metadata, tree, readme)
+    bb.save()
+    await bb.sync_to_supabase()
+
+    return AnalyzeRepoResponse(
+        metadata=metadata,
+        readme=readme,
+        tree=tree,
+        tree_truncated=truncated,
+        architecture=architecture,
+        research_brief=brief,
+        stats=stats,
+        blackboard_summary=bb.summary(),
+        provider=provider_used,
+        cached=False,
+        fallback_reason=fallback_reason,
+    )
+
+
+@app.get("/api/repos/file", response_model=FileContentResponse)
+async def get_repository_file(
+    repo_url: str = Query(..., description="GitHub repo URL or owner/repo"),
+    path: str = Query(..., description="File path inside repository"),
+    ref: Optional[str] = Query(None, description="Optional branch/commit ref"),
+) -> FileContentResponse:
+    owner, repo = parse_github_url(repo_url)
+    return await github.fetch_file(owner, repo, path, ref=ref)
+
+
+@app.post("/api/explain", response_model=ExplainResponse)
+async def explain_code(payload: ExplainRequest) -> ExplainResponse:
+    owner, repo = parse_github_url(payload.repo_url)
+    repo_key = canonical_repo_key(owner, repo)
+    file_obj = await github.fetch_file(owner, repo, payload.file_path)
+
+    bb = SwarmBlackboard(repo_key)
+    if payload.force_refresh or not bb.get_cached_explanation(file_obj.path, file_obj.sha, payload.level, payload.symbol):
+        bb.next_iteration()
+
+    result, provider_used, cached, fallback_reason = await analysis_agent.run(
+        bb, file_obj, payload.level, payload.symbol, force_refresh=payload.force_refresh
+    )
+    bb.save()
+    await bb.sync_to_supabase()
+
+    return ExplainResponse(
+        repo_key=repo_key,
+        file_path=file_obj.path,
+        symbol=payload.symbol,
+        level=payload.level,
+        purpose=result["purpose"],
+        summary=result["summary"],
+        dependencies=result["dependencies"],
+        execution_flow=result["execution_flow"],
+        key_symbols=result["key_symbols"],
+        tips=result["tips"],
+        provider=provider_used,
+        verification_status=result["verification_status"],
+        cached=cached,
+        blackboard_iteration=bb.iteration,
+        source_sha=file_obj.sha,
+        fallback_reason=fallback_reason,
+    )
+
+
+@app.post("/api/bugs/scan", response_model=BugScanResponse)
+async def scan_bugs(payload: BugScanRequest) -> BugScanResponse:
+    owner, repo = parse_github_url(payload.repo_url)
+    repo_key = canonical_repo_key(owner, repo)
+
+    file_paths = [p.strip() for p in payload.file_paths if p.strip()]
+    if not file_paths:
+        raise HTTPException(status_code=400, detail="Select at least one source file to scan.")
+
+    bb = SwarmBlackboard(repo_key)
+    bb.next_iteration()
+
+    all_findings: List[BugFinding] = []
+    scanned: List[str] = []
+    skipped_cached: List[str] = []
+    last_provider = "local"
+    last_fallback: Optional[str] = None
+
+    for fp in file_paths[:8]:
+        file_obj = await github.fetch_file(owner, repo, fp)
+        findings, was_cached, provider_used, fb = await bug_agent.run(
+            bb, file_obj, force_refresh=payload.force_refresh
+        )
+        all_findings.extend(findings)
+        if was_cached:
+            skipped_cached.append(fp)
+        else:
+            scanned.append(fp)
+            last_provider = provider_used
+            if fb:
+                last_fallback = fb
+
+    bb.save()
+    await bb.sync_to_supabase()
+
+    summary = {"high": 0, "medium": 0, "low": 0, "info": 0, "verified_static": 0, "ai_or_heuristic": 0}
+    for f in all_findings:
+        summary[f.severity] = summary.get(f.severity, 0) + 1
+        if f.verification_status == "verified_static":
+            summary["verified_static"] += 1
+        else:
+            summary["ai_or_heuristic"] += 1
+
+    return BugScanResponse(
+        repo_key=repo_key,
+        scanned_files=scanned,
+        skipped_cached_files=skipped_cached,
+        findings=all_findings,
+        summary=summary,
+        provider=last_provider,
+        note="Findings labeled 'verified_static' come from deterministic AST/pattern checks; 'ai_suggestion' and 'heuristic_suggestion' require manual review.",
+        blackboard_iteration=bb.iteration,
+        fallback_reason=last_fallback,
+    )
+
+
+@app.get("/api/contributions", response_model=ContributionsResponse)
+async def get_contributions(
+    repo_url: str = Query(..., description="GitHub repo URL or owner/repo"),
+    force_refresh: bool = Query(False),
+) -> ContributionsResponse:
+    owner, repo = parse_github_url(repo_url)
+    repo_key = canonical_repo_key(owner, repo)
+
+    metadata = await github.fetch_metadata(owner, repo, force_refresh=force_refresh)
+    tree_task = github.fetch_tree(owner, repo, metadata.default_branch, force_refresh=force_refresh)
+    issues_task = github.fetch_issues(owner, repo, limit=30, force_refresh=force_refresh)
+    (tree, _), issues = await asyncio.gather(tree_task, issues_task)
+
+    bb = SwarmBlackboard(repo_key)
+    bb.next_iteration()
+    ideas, roadmap, provider_used, fallback_reason = await contribution_agent.run(bb, metadata, tree, issues)
+    bb.save()
+    await bb.sync_to_supabase()
+
+    beginner_issues = [i for i in issues if i.is_beginner_friendly]
+    return ContributionsResponse(
+        repo_key=repo_key,
+        issues=issues,
+        beginner_friendly_issues=beginner_issues,
+        recommendations=ideas,
+        roadmap=roadmap,
+        provider=provider_used,
+        blackboard_iteration=bb.iteration,
+        fallback_reason=fallback_reason,
+    )
+
+
+@app.post("/api/chat", response_model=ChatResponse)
+async def repository_chat(payload: ChatRequest) -> ChatResponse:
+    owner, repo = parse_github_url(payload.repo_url)
+    repo_key = canonical_repo_key(owner, repo)
+
+    metadata = await github.fetch_metadata(owner, repo)
+    tree, _ = await github.fetch_tree(owner, repo, metadata.default_branch)
+
+    target_files = select_relevant_files(payload.message, tree, payload.focus_files, limit=4)
+    fetched = []
+    for fp in target_files:
+        try:
+            fetched.append(await github.fetch_file(owner, repo, fp))
+        except GitHubError:
+            continue
+
+    bb = SwarmBlackboard(repo_key)
+    bb.next_iteration()
+    reply, sources, code_example, provider_used, verification, trace, fallback_reason = await synthesis_agent.run(
+        bb, metadata, payload.message, fetched, payload.history
+    )
+    bb.save()
+    await bb.sync_to_supabase()
+
+    return ChatResponse(
+        repo_key=repo_key,
+        session_id=payload.session_id,
+        reply=reply,
+        sources=sources,
+        code_example=code_example,
+        provider=provider_used,
+        verification_status=verification,  # type: ignore[arg-type]
+        blackboard_iteration=bb.iteration,
+        agent_trace=trace,
+        fallback_reason=fallback_reason,
+    )
+
+
+@app.get("/api/swarm/state")
+async def get_swarm_state(repo_url: str = Query(..., description="GitHub repo URL or owner/repo")) -> Dict[str, Any]:
+    owner, repo = parse_github_url(repo_url)
+    repo_key = canonical_repo_key(owner, repo)
+    bb = SwarmBlackboard(repo_key)
+    return {
+        "summary": bb.summary(),
+        "synthesis_packet": bb.build_synthesis_packet(),
+    }
+
+
+@app.get("/api/irys/status")
+async def get_irys_status() -> Dict[str, Any]:
+    return DedicatedIrysAdapter().safe_status_dict()
+
+
+@app.post("/api/compare", response_model=CompareResponse)
+async def compare_providers(payload: CompareRequest) -> CompareResponse:
+    """
+    Compare RepoMind's local deterministic engine against the dedicated Irys adapter
+    using the exact same repository question and fetched GitHub files.
+    Never fabricates Irys answers or token counts when Irys is not connected.
+    """
+    owner, repo = parse_github_url(payload.repo_url)
+    repo_key = canonical_repo_key(owner, repo)
+
+    metadata = await github.fetch_metadata(owner, repo)
+    tree, _ = await github.fetch_tree(owner, repo, metadata.default_branch)
+
+    target_files = select_relevant_files(payload.question, tree, payload.focus_files, limit=4)
+    fetched: List[FileContentResponse] = []
+    for fp in target_files:
+        try:
+            fetched.append(await github.fetch_file(owner, repo, fp))
+        except GitHubError:
+            continue
+    fetched_paths = [f.path for f in fetched]
+
+    bb = SwarmBlackboard(repo_key)
+    packet = bb.build_synthesis_packet()
+
+    # 1. Local engine run (real timing, real fetched files)
+    local_started = time.perf_counter()
+    local_reply, local_sources, local_code, _, local_verif, _, _ = await synthesis_agent.run(
+        bb,
+        metadata,
+        payload.question,
+        fetched,
+        [],
+        provider=LocalHeuristicProvider(),
+    )
+    local_latency_ms = round((time.perf_counter() - local_started) * 1000, 2)
+
+    local_entry = ProviderComparisonEntry(
+        provider="local",
+        label="RepoMind Local Engine",
+        status="completed",
+        latency_ms=local_latency_ms,
+        response=local_reply,
+        sources=local_sources,
+        source_accuracy=compute_source_accuracy([s.file_path for s in local_sources], fetched_paths),
+        response_quality_heuristic=compute_response_quality_score(
+            reply=local_reply,
+            sources=local_sources,
+            has_code_example=bool(local_code),
+        ),
+        token_usage=TokenUsageSchema(exposed_by_provider=False),
+        verification_status=local_verif,  # type: ignore[arg-type]
+        note="Deterministic local grounded synthesis; token usage is not applicable.",
+    )
+
+    # 2. Dedicated Irys adapter run (refuses unverified endpoints honestly)
+    irys_adapter = DedicatedIrysAdapter()
+    irys_op = await irys_adapter.answer_question(metadata, payload.question, fetched, packet)
+    irys_sources = [s for s in local_sources if s.file_path in irys_op.cited_files]
+    irys_entry = ProviderComparisonEntry(
+        provider="irys",
+        label="Irys AI Interface",
+        status="completed" if irys_op.status == "connected" else irys_op.status,
+        latency_ms=irys_op.latency_ms,
+        response=irys_op.output,
+        sources=irys_sources,
+        source_accuracy=compute_source_accuracy(irys_op.cited_files, fetched_paths),
+        response_quality_heuristic=compute_response_quality_score(
+            reply=irys_op.output or "",
+            sources=irys_sources,
+            has_code_example=False,
+        ),
+        token_usage=TokenUsageSchema(
+            prompt_tokens=irys_op.usage.prompt_tokens,
+            completion_tokens=irys_op.usage.completion_tokens,
+            total_tokens=irys_op.usage.total_tokens,
+            exposed_by_provider=irys_op.usage.exposed_by_provider,
+        ),
+        verification_status="ai_suggestion" if irys_op.output else None,
+        note=irys_op.message,
+    )
+
+    return CompareResponse(
+        repo_key=repo_key,
+        question=payload.question,
+        fetched_files=fetched_paths,
+        local_result=local_entry,
+        irys_result=irys_entry,
+        irys_connection_state=irys_adapter.connection_state,
+        irys_connection_state_label=irys_adapter.connection_state_label,
+        metrics_note=(
+            "response_quality_heuristic is an automated structure/grounding indicator (0–1), not a human grade. "
+            "token_usage is populated only when exposed by a connected provider."
+        ),
+    )
