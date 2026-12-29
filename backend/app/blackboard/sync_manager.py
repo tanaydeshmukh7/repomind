@@ -1,0 +1,662 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Literal, Optional, Tuple
+
+from pydantic import BaseModel, Field
+
+from app.blackboard.base import BlackboardAdapter, BlackboardError
+from app.blackboard.local_adapter import LocalBlackboardAdapter
+from app.blackboard.models import (
+    Blackboard,
+    Entry,
+    EntryInput,
+    EvidenceReference,
+    OperatingMode,
+    SignalPriority,
+    SignalType,
+    SyncConflict,
+    SyncStatus,
+    utc_now_iso,
+)
+from app.irys_adapter import scrub_sensitive
+
+logger = logging.getLogger(__name__)
+
+
+def _parse_iso(ts: Optional[str]) -> Optional[datetime]:
+    if not ts:
+        return None
+    raw = ts.strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def entry_fingerprint(entry: Entry) -> str:
+    """Compute canonical deduplication fingerprint matching EntryInput.content_fingerprint()."""
+    if entry.content_hash:
+        return entry.content_hash
+    reconstructed = EntryInput(
+        type=entry.type,
+        content=entry.content,
+        source=entry.source,
+        external_id=entry.external_id,
+    )
+    return reconstructed.content_fingerprint()
+
+
+def entry_logical_key(
+    *,
+    external_id: Optional[str],
+    entry_type: str,
+    label: Optional[str],
+    source: Optional[EvidenceReference],
+) -> Optional[str]:
+    """
+    Identify whether two entries with *different* content represent the same logical claim
+    so we can detect stale-vs-new conflicts instead of blindly appending or overwriting.
+    """
+    if external_id:
+        return f"ext:{external_id.strip()}"
+    if source and source.source_file and label:
+        return f"file:{source.source_file.strip().lower()}|{entry_type}|{label.strip().lower()}"
+    if source and source.document and label:
+        return f"doc:{source.document.strip().lower()}|{entry_type}|{label.strip().lower()}"
+    return None
+
+
+class SyncQueueItem(BaseModel):
+    """Persistent pending synchronization operation."""
+
+    op_id: str = Field(default_factory=lambda: f"op-{uuid.uuid4().hex[:10]}")
+    operation: Literal["add_document", "add_entries", "add_signal"]
+    blackboard_id: str
+    worker_id: str = "agent"
+    payload: Dict[str, Any] = Field(default_factory=dict)
+    attempts: int = 0
+    last_error: Optional[str] = None
+    created_at: str = Field(default_factory=utc_now_iso)
+    updated_at: str = Field(default_factory=utc_now_iso)
+
+
+class SyncLogEntry(BaseModel):
+    timestamp: str = Field(default_factory=utc_now_iso)
+    level: Literal["info", "warning", "error"] = "info"
+    event: str
+    blackboard_id: Optional[str] = None
+    detail: str = ""
+
+
+class SyncOutcome(BaseModel):
+    """Detailed outcome returned after a sync or queue flush attempt."""
+
+    status: Literal["synced", "partial", "local_only", "pending_remote_transport", "failed"]
+    synced_entries: int = 0
+    skipped_duplicates: int = 0
+    conflicts: List[SyncConflict] = Field(default_factory=list)
+    failed_ops: int = 0
+    remaining_pending: int = 0
+    error: Optional[str] = None
+    logs: List[SyncLogEntry] = Field(default_factory=list)
+
+
+class SyncManager:
+    """
+    Safe, idempotent synchronization coordinator between LocalBlackboardAdapter
+    and an optional remote/MCP BlackboardAdapter.
+
+    Guarantees:
+    - Writes to local storage first so repository analysis never loses data offline.
+    - Client-side entry deduplication (critical because @iqidis/blackboard-mcp does not
+      deduplicate entries server-side).
+    - Conflict detection using logical keys, content fingerprints, and ISO timestamps:
+      never silently overwrites a newer remote finding with stale local data.
+    - Bounded exponential backoff retries on transient errors.
+    - Persistent pending-operation queue (`sync_queue.json`) surviving backend restarts.
+    - Explicit partial-failure reporting and structured sync logs.
+    """
+
+    def __init__(
+        self,
+        local: LocalBlackboardAdapter,
+        remote: Optional[BlackboardAdapter] = None,
+        *,
+        state_dir: Optional[Path] = None,
+        mode: OperatingMode = "local",
+        max_retries: int = 2,
+        backoff_seconds: float = 0.2,
+    ) -> None:
+        self.local = local
+        self.remote = remote
+        self.mode: OperatingMode = mode
+        self.state_dir = Path(state_dir) if state_dir else local.store_dir
+        self.queue_path = self.state_dir / "sync_queue.json"
+        self.meta_path = self.state_dir / "sync_meta.json"
+        self.max_retries = max(0, max_retries)
+        self.backoff_seconds = max(0.01, backoff_seconds)
+
+        self._queue: List[SyncQueueItem] = []
+        self._logs: List[SyncLogEntry] = []
+        self._conflicts: List[SyncConflict] = []
+        self.last_sync_at: Optional[str] = None
+        self.last_error: Optional[str] = None
+        self.synced_ops: int = 0
+        self.failed_ops: int = 0
+        self.active_blackboard_id: Optional[str] = None
+        self._load_state()
+
+    def _load_state(self) -> None:
+        if self.queue_path.exists():
+            try:
+                raw_q = json.loads(self.queue_path.read_text(encoding="utf-8"))
+                if isinstance(raw_q, list):
+                    self._queue = [SyncQueueItem.model_validate(item) for item in raw_q]
+            except (OSError, json.JSONDecodeError, ValueError) as exc:
+                logger.warning("Failed to load sync queue from %s: %s", self.queue_path, exc)
+                self._queue = []
+        if self.meta_path.exists():
+            try:
+                meta = json.loads(self.meta_path.read_text(encoding="utf-8"))
+                if isinstance(meta, dict):
+                    self.last_sync_at = meta.get("last_sync_at")
+                    self.last_error = meta.get("last_error")
+                    self.synced_ops = int(meta.get("synced_ops") or 0)
+                    self.failed_ops = int(meta.get("failed_ops") or 0)
+                    self.active_blackboard_id = meta.get("active_blackboard_id")
+                    self._conflicts = [
+                        SyncConflict.model_validate(c) for c in (meta.get("conflicts") or [])[-50:]
+                    ]
+                    self._logs = [
+                        SyncLogEntry.model_validate(l) for l in (meta.get("logs") or [])[-100:]
+                    ]
+            except (OSError, json.JSONDecodeError, ValueError) as exc:
+                logger.warning("Failed to load sync metadata from %s: %s", self.meta_path, exc)
+
+    def _persist_state(self) -> None:
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        q_tmp = self.queue_path.with_suffix(".tmp")
+        q_tmp.write_text(json.dumps([item.model_dump() for item in self._queue], indent=2), encoding="utf-8")
+        q_tmp.replace(self.queue_path)
+
+        meta = {
+            "last_sync_at": self.last_sync_at,
+            "last_error": self.last_error,
+            "synced_ops": self.synced_ops,
+            "failed_ops": self.failed_ops,
+            "active_blackboard_id": self.active_blackboard_id,
+            "conflicts": [c.model_dump() for c in self._conflicts[-50:]],
+            "logs": [l.model_dump() for l in self._logs[-100:]],
+        }
+        m_tmp = self.meta_path.with_suffix(".tmp")
+        m_tmp.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        m_tmp.replace(self.meta_path)
+
+    def _log(self, level: Literal["info", "warning", "error"], event: str, blackboard_id: Optional[str], detail: str) -> SyncLogEntry:
+        clean_detail = scrub_sensitive(detail)
+        entry = SyncLogEntry(level=level, event=event, blackboard_id=blackboard_id, detail=clean_detail)
+        self._logs.append(entry)
+        if len(self._logs) > 100:
+            self._logs = self._logs[-100:]
+        getattr(logger, level)("blackboard_sync event=%s bb=%s detail=%s", event, blackboard_id, clean_detail)
+        return entry
+
+    def _enqueue(self, item: SyncQueueItem) -> None:
+        # Avoid enqueuing identical pending op payloads twice
+        serialized = json.dumps(item.payload, sort_keys=True)
+        for existing in self._queue:
+            if (
+                existing.operation == item.operation
+                and existing.blackboard_id == item.blackboard_id
+                and json.dumps(existing.payload, sort_keys=True) == serialized
+            ):
+                return
+        self._queue.append(item)
+        self._persist_state()
+
+    async def _call_with_retry(self, coro_factory):
+        last_exc: Optional[BlackboardError] = None
+        total_attempts = self.max_retries + 1
+        for attempt in range(1, total_attempts + 1):
+            try:
+                return await coro_factory()
+            except BlackboardError as exc:
+                last_exc = exc
+                if not exc.retryable or attempt >= total_attempts:
+                    raise
+                await asyncio.sleep(self.backoff_seconds * (2 ** (attempt - 1)))
+        if last_exc:
+            raise last_exc
+
+    def _filter_entries_for_remote(
+        self,
+        candidates: List[EntryInput],
+        remote_state: Blackboard,
+        local_updated_at: Optional[str] = None,
+    ) -> Tuple[List[EntryInput], int, List[SyncConflict]]:
+        """
+        Client-side deduplication and stale-vs-new conflict protection against remote state.
+        Returns (entries_to_push, skipped_duplicate_count, detected_conflicts).
+        """
+        remote_hashes = {entry_fingerprint(e) for e in remote_state.entries}
+        remote_by_key: Dict[str, Entry] = {}
+        for re_entry in remote_state.entries:
+            lkey = entry_logical_key(
+                external_id=re_entry.external_id,
+                entry_type=re_entry.type,
+                label=re_entry.label,
+                source=re_entry.source,
+            )
+            if lkey:
+                prev = remote_by_key.get(lkey)
+                if prev is None:
+                    remote_by_key[lkey] = re_entry
+                else:
+                    prev_ts = _parse_iso(prev.updated_at or prev.created_at)
+                    curr_ts = _parse_iso(re_entry.updated_at or re_entry.created_at)
+                    if curr_ts and (prev_ts is None or curr_ts > prev_ts):
+                        remote_by_key[lkey] = re_entry
+
+        local_ts = _parse_iso(local_updated_at) or _parse_iso(utc_now_iso())
+        to_push: List[EntryInput] = []
+        skipped = 0
+        conflicts: List[SyncConflict] = []
+
+        for item in candidates:
+            fp = item.content_fingerprint()
+            if fp in remote_hashes:
+                skipped += 1
+                continue
+
+            lkey = entry_logical_key(
+                external_id=item.external_id,
+                entry_type=item.type,
+                label=item.label,
+                source=item.source,
+            )
+            if lkey and lkey in remote_by_key:
+                remote_entry = remote_by_key[lkey]
+                remote_ts = _parse_iso(remote_entry.updated_at or remote_entry.created_at)
+                # Explicit item timestamp overrides batch timestamp if supplied
+                item_ts = _parse_iso(str(item.metadata.get("updated_at") or item.metadata.get("created_at") or "")) or local_ts
+                if remote_ts and item_ts and remote_ts >= item_ts:
+                    conflicts.append(
+                        SyncConflict(
+                            entry_id=remote_entry.id,
+                            content_hash=fp,
+                            reason=f"Remote entry '{remote_entry.id}' is newer or equal in timestamp for key '{lkey}'; kept remote.",
+                            local_updated_at=item_ts.isoformat() if item_ts else None,
+                            remote_updated_at=remote_ts.isoformat(),
+                            resolution="kept_remote",
+                        )
+                    )
+                    continue
+                # Local is strictly newer: still refuse blind overwrite — flag for review
+                conflicts.append(
+                    SyncConflict(
+                        entry_id=remote_entry.id,
+                        content_hash=fp,
+                        reason=f"Local candidate differs from remote entry '{remote_entry.id}' for key '{lkey}'; held for explicit review.",
+                        local_updated_at=item_ts.isoformat() if item_ts else None,
+                        remote_updated_at=remote_ts.isoformat() if remote_ts else None,
+                        resolution="pending_review",
+                    )
+                )
+                continue
+
+            to_push.append(item)
+            remote_hashes.add(fp)
+
+        return to_push, skipped, conflicts
+
+    async def write_document(
+        self,
+        local_bb_id: str,
+        name: str,
+        text: str,
+        *,
+        sections: Optional[List[str]] = None,
+        remote_bb_id: Optional[str] = None,
+    ) -> Tuple[str, SyncOutcome]:
+        """Write document locally first, then safely register on remote if missing."""
+        local_doc = await self.local.add_document(local_bb_id, name, text, sections=sections)
+        target_bb = remote_bb_id or local_bb_id
+        if self.remote is None:
+            return local_doc.id, SyncOutcome(status="local_only", remaining_pending=len(self._queue))
+
+        logs: List[SyncLogEntry] = []
+        try:
+            state = await self._call_with_retry(lambda: self.remote.get_state(target_bb, max_entries=200))
+            if any(d.name == name for d in state.documents):
+                logs.append(self._log("info", "doc_dedup_skip", target_bb, f"Document '{name}' already registered remotely."))
+                return local_doc.id, SyncOutcome(status="synced", skipped_duplicates=1, remaining_pending=len(self._queue), logs=logs)
+            await self._call_with_retry(lambda: self.remote.add_document(target_bb, name, text, sections=sections))
+            self.synced_ops += 1
+            self.last_sync_at = utc_now_iso()
+            self.last_error = None
+            self.active_blackboard_id = target_bb
+            logs.append(self._log("info", "doc_synced", target_bb, f"Registered document '{name}'."))
+            self._persist_state()
+            return local_doc.id, SyncOutcome(status="synced", remaining_pending=len(self._queue), logs=logs)
+        except BlackboardError as exc:
+            msg = scrub_sensitive(exc.message)
+            self.last_error = msg
+            self.failed_ops += 1
+            if exc.code == "pending_remote_transport":
+                logs.append(self._log("warning", "doc_pending_remote", target_bb, msg))
+                self._enqueue(SyncQueueItem(operation="add_document", blackboard_id=target_bb, payload={"name": name, "text": text, "sections": sections or []}))
+                return local_doc.id, SyncOutcome(status="pending_remote_transport", error=msg, remaining_pending=len(self._queue), logs=logs)
+            self._enqueue(SyncQueueItem(operation="add_document", blackboard_id=target_bb, payload={"name": name, "text": text, "sections": sections or []}))
+            logs.append(self._log("warning", "doc_queued_offline", target_bb, f"Queued document '{name}': {msg}"))
+            return local_doc.id, SyncOutcome(status="failed", failed_ops=1, error=msg, remaining_pending=len(self._queue), logs=logs)
+
+    async def write_entries(
+        self,
+        local_bb_id: str,
+        entries: List[EntryInput],
+        *,
+        worker_id: str = "agent",
+        remote_bb_id: Optional[str] = None,
+    ) -> SyncOutcome:
+        """
+        Persist entries locally first, then deduplicate/conflict-check against remote
+        before pushing to MCP. Never loses findings when remote is offline.
+        """
+        local_res = await self.local.add_entries(local_bb_id, entries, worker_id=worker_id)
+        local_skipped = len(local_res.skipped_duplicates)
+        logs: List[SyncLogEntry] = []
+
+        if not entries:
+            return SyncOutcome(status="local_only", skipped_duplicates=local_skipped, remaining_pending=len(self._queue))
+
+        if self.remote is None:
+            logs.append(self._log("info", "entries_local_only", local_bb_id, f"Saved {len(local_res.created_entries)} entry/entries locally."))
+            return SyncOutcome(
+                status="local_only",
+                synced_entries=0,
+                skipped_duplicates=local_skipped,
+                remaining_pending=len(self._queue),
+                logs=logs,
+            )
+
+        target_bb = remote_bb_id or local_bb_id
+        # Push newly accepted entries (or original inputs if checking idempotency)
+        candidates = [
+            item for item in entries
+            if item.content_fingerprint() not in set(local_res.skipped_duplicates)
+        ]
+        if not candidates:
+            logs.append(self._log("info", "entries_local_dedup", target_bb, f"Skipped {local_skipped} duplicate local entry/entries."))
+            return SyncOutcome(status="synced", skipped_duplicates=local_skipped, remaining_pending=len(self._queue), logs=logs)
+
+        try:
+            remote_state = await self._call_with_retry(
+                lambda: self.remote.get_state(target_bb, entry_status="active,disputed,superseded", max_entries=500)
+            )
+            to_push, remote_skipped, conflicts = self._filter_entries_for_remote(
+                candidates,
+                remote_state,
+                local_updated_at=utc_now_iso(),
+            )
+            if conflicts:
+                self._conflicts.extend(conflicts)
+                self._conflicts = self._conflicts[-50:]
+                for c in conflicts:
+                    logs.append(self._log("warning", "entry_conflict", target_bb, c.reason))
+
+            pushed = 0
+            if to_push:
+                await self._call_with_retry(
+                    lambda: self.remote.add_entries(target_bb, to_push, worker_id=worker_id)
+                )
+                pushed = len(to_push)
+                self.synced_ops += 1
+                self.last_sync_at = utc_now_iso()
+                self.last_error = None
+                self.active_blackboard_id = target_bb
+                logs.append(self._log("info", "entries_synced", target_bb, f"Synced {pushed} entry/entries; skipped {local_skipped + remote_skipped} duplicate(s)."))
+            else:
+                self.last_sync_at = utc_now_iso()
+                logs.append(self._log("info", "entries_noop", target_bb, f"No new entries to push ({local_skipped + remote_skipped} duplicate(s), {len(conflicts)} conflict(s))."))
+
+            self._persist_state()
+            return SyncOutcome(
+                status="partial" if conflicts else "synced",
+                synced_entries=pushed,
+                skipped_duplicates=local_skipped + remote_skipped,
+                conflicts=conflicts,
+                remaining_pending=len(self._queue),
+                logs=logs,
+            )
+        except BlackboardError as exc:
+            msg = scrub_sensitive(exc.message)
+            self.last_error = msg
+            self.failed_ops += 1
+            self._enqueue(
+                SyncQueueItem(
+                    operation="add_entries",
+                    blackboard_id=target_bb,
+                    worker_id=worker_id,
+                    payload={"entries": [e.model_dump() for e in candidates]},
+                )
+            )
+            status: Literal["pending_remote_transport", "failed"] = (
+                "pending_remote_transport" if exc.code == "pending_remote_transport" else "failed"
+            )
+            logs.append(self._log("warning", "entries_queued_offline", target_bb, f"Queued {len(candidates)} entry/entries ({status}): {msg}"))
+            return SyncOutcome(
+                status=status,
+                skipped_duplicates=local_skipped,
+                failed_ops=1,
+                error=msg,
+                remaining_pending=len(self._queue),
+                logs=logs,
+            )
+
+    async def write_signal(
+        self,
+        local_bb_id: str,
+        signal_type: SignalType,
+        content: str,
+        *,
+        priority: SignalPriority = "medium",
+        origin_entry: Optional[str] = None,
+        remote_bb_id: Optional[str] = None,
+    ) -> SyncOutcome:
+        await self.local.add_signal(
+            local_bb_id,
+            signal_type,
+            content,
+            priority=priority,
+            origin_entry=origin_entry,
+        )
+        if self.remote is None:
+            return SyncOutcome(status="local_only", remaining_pending=len(self._queue))
+        target_bb = remote_bb_id or local_bb_id
+        logs: List[SyncLogEntry] = []
+        try:
+            res = await self._call_with_retry(
+                lambda: self.remote.add_signal(
+                    target_bb,
+                    signal_type,
+                    content,
+                    priority=priority,
+                    origin_entry=origin_entry,
+                )
+            )
+            self.synced_ops += 1
+            self.last_sync_at = utc_now_iso()
+            self.last_error = None
+            self._persist_state()
+            logs.append(self._log("info", "signal_synced", target_bb, f"Signal synced (deduped={res.deduped})."))
+            return SyncOutcome(
+                status="synced",
+                skipped_duplicates=1 if res.deduped else 0,
+                remaining_pending=len(self._queue),
+                logs=logs,
+            )
+        except BlackboardError as exc:
+            msg = scrub_sensitive(exc.message)
+            self.last_error = msg
+            self.failed_ops += 1
+            self._enqueue(
+                SyncQueueItem(
+                    operation="add_signal",
+                    blackboard_id=target_bb,
+                    payload={
+                        "signal_type": signal_type,
+                        "content": content,
+                        "priority": priority,
+                        "origin_entry": origin_entry,
+                    },
+                )
+            )
+            status: Literal["pending_remote_transport", "failed"] = (
+                "pending_remote_transport" if exc.code == "pending_remote_transport" else "failed"
+            )
+            logs.append(self._log("warning", "signal_queued_offline", target_bb, msg))
+            return SyncOutcome(status=status, failed_ops=1, error=msg, remaining_pending=len(self._queue), logs=logs)
+
+    async def flush_pending(self) -> SyncOutcome:
+        """Drain queued offline operations safely with deduplication & partial-failure handling."""
+        if self.remote is None:
+            return SyncOutcome(status="local_only", remaining_pending=len(self._queue))
+        if not self._queue:
+            return SyncOutcome(status="synced", remaining_pending=0)
+
+        remaining: List[SyncQueueItem] = []
+        synced_entries = 0
+        skipped_dups = 0
+        all_conflicts: List[SyncConflict] = []
+        failed_ops = 0
+        last_err: Optional[str] = None
+        saw_pending_transport = False
+        logs: List[SyncLogEntry] = []
+
+        for item in self._queue:
+            try:
+                if item.operation == "add_document":
+                    state = await self._call_with_retry(lambda: self.remote.get_state(item.blackboard_id, max_entries=200))
+                    if any(d.name == item.payload.get("name") for d in state.documents):
+                        skipped_dups += 1
+                    else:
+                        await self._call_with_retry(
+                            lambda: self.remote.add_document(
+                                item.blackboard_id,
+                                str(item.payload.get("name", "")),
+                                str(item.payload.get("text", "")),
+                                sections=item.payload.get("sections") or None,
+                            )
+                        )
+                        self.synced_ops += 1
+                elif item.operation == "add_entries":
+                    parsed = [EntryInput.model_validate(e) for e in item.payload.get("entries", [])]
+                    state = await self._call_with_retry(
+                        lambda: self.remote.get_state(item.blackboard_id, entry_status="active,disputed,superseded", max_entries=500)
+                    )
+                    to_push, sk, conflicts = self._filter_entries_for_remote(parsed, state, local_updated_at=item.created_at)
+                    skipped_dups += sk
+                    if conflicts:
+                        all_conflicts.extend(conflicts)
+                        self._conflicts.extend(conflicts)
+                    if to_push:
+                        await self._call_with_retry(
+                            lambda: self.remote.add_entries(item.blackboard_id, to_push, worker_id=item.worker_id)
+                        )
+                        synced_entries += len(to_push)
+                        self.synced_ops += 1
+                elif item.operation == "add_signal":
+                    res = await self._call_with_retry(
+                        lambda: self.remote.add_signal(
+                            item.blackboard_id,
+                            item.payload["signal_type"],
+                            item.payload["content"],
+                            priority=item.payload.get("priority", "medium"),
+                            origin_entry=item.payload.get("origin_entry"),
+                        )
+                    )
+                    if res.deduped:
+                        skipped_dups += 1
+                    self.synced_ops += 1
+            except BlackboardError as exc:
+                item.attempts += 1
+                item.last_error = scrub_sensitive(exc.message)
+                item.updated_at = utc_now_iso()
+                remaining.append(item)
+                failed_ops += 1
+                last_err = item.last_error
+                if exc.code == "pending_remote_transport":
+                    saw_pending_transport = True
+                logs.append(self._log("warning", "flush_op_failed", item.blackboard_id, f"{item.operation} ({item.op_id}): {item.last_error}"))
+
+        self._queue = remaining
+        if failed_ops == 0:
+            self.last_sync_at = utc_now_iso()
+            self.last_error = None
+            status: Literal["synced", "partial", "local_only", "pending_remote_transport", "failed"] = (
+                "partial" if all_conflicts else "synced"
+            )
+            logs.append(self._log("info", "flush_completed", self.active_blackboard_id, f"Flushed queue; synced={synced_entries}, dedup={skipped_dups}."))
+        elif saw_pending_transport:
+            self.last_error = last_err
+            status = "pending_remote_transport"
+        elif synced_entries > 0 or skipped_dups > 0:
+            self.last_error = last_err
+            self.failed_ops += failed_ops
+            status = "partial"
+        else:
+            self.last_error = last_err
+            self.failed_ops += failed_ops
+            status = "failed"
+
+        self._persist_state()
+        return SyncOutcome(
+            status=status,
+            synced_entries=synced_entries,
+            skipped_duplicates=skipped_dups,
+            conflicts=all_conflicts,
+            failed_ops=failed_ops,
+            remaining_pending=len(remaining),
+            error=last_err,
+            logs=logs,
+        )
+
+    def get_status(self) -> SyncStatus:
+        if self.remote is None:
+            state: Literal["idle", "syncing", "synced", "degraded", "pending_remote_transport", "failed"] = "idle"
+        elif self.last_error and "pending_remote_transport" in self.last_error:
+            state = "pending_remote_transport"
+        elif self._queue and self.last_error:
+            state = "degraded"
+        elif self._conflicts:
+            state = "degraded"
+        elif self.last_sync_at:
+            state = "synced"
+        else:
+            state = "idle"
+
+        return SyncStatus(
+            state=state,
+            mode=self.mode,
+            adapter=self.remote.name if self.remote else self.local.name,
+            active_blackboard_id=self.active_blackboard_id,
+            last_sync_at=self.last_sync_at,
+            pending_ops=len(self._queue),
+            synced_ops=self.synced_ops,
+            failed_ops=self.failed_ops,
+            conflict_count=len(self._conflicts),
+            last_error=self.last_error,
+            conflicts=list(self._conflicts[-10:]),
+            details={"recent_logs": [l.model_dump() for l in self._logs[-10:]]},
+        )

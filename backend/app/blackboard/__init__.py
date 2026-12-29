@@ -1,0 +1,65 @@
+from app.blackboard.agent_bridge import ActivityStore, AgentBlackboardBridge
+from app.blackboard.base import BlackboardAdapter, BlackboardError
+from app.blackboard.irys_mcp_adapter import IrysMcpAdapter, McpTransport, StdioMcpTransport
+from app.blackboard.local_adapter import LocalBlackboardAdapter
+from app.blackboard.models import (
+    AdapterHealth,
+    AddEntriesResult,
+    AddSignalResult,
+    AgentExecution,
+    Blackboard,
+    BlackboardListItem,
+    ConvergenceReport,
+    Document,
+    Entry,
+    EntryInput,
+    EvidenceReference,
+    IterateResult,
+    OperatingMode,
+    SearchResult,
+    Signal,
+    SnapshotInfo,
+    SyncConflict,
+    SyncStatus,
+    SynthesisPacket,
+)
+from app.blackboard.registry import BlackboardRegistry
+from app.blackboard.supabase_store import SupabaseResult, SupabaseStore
+from app.blackboard.sync_manager import SyncLogEntry, SyncManager, SyncOutcome, SyncQueueItem
+
+__all__ = [
+    "ActivityStore",
+    "AdapterHealth",
+    "AddEntriesResult",
+    "AddSignalResult",
+    "AgentBlackboardBridge",
+    "AgentExecution",
+    "Blackboard",
+    "BlackboardAdapter",
+    "BlackboardError",
+    "BlackboardListItem",
+    "BlackboardRegistry",
+    "ConvergenceReport",
+    "Document",
+    "Entry",
+    "EntryInput",
+    "EvidenceReference",
+    "IrysMcpAdapter",
+    "IterateResult",
+    "LocalBlackboardAdapter",
+    "McpTransport",
+    "OperatingMode",
+    "SearchResult",
+    "Signal",
+    "SnapshotInfo",
+    "StdioMcpTransport",
+    "SupabaseResult",
+    "SupabaseStore",
+    "SyncConflict",
+    "SyncLogEntry",
+    "SyncManager",
+    "SyncOutcome",
+    "SyncQueueItem",
+    "SyncStatus",
+    "SynthesisPacket",
+]
