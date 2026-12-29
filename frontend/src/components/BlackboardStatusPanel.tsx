@@ -1,0 +1,404 @@
+import { useCallback, useEffect, useState } from 'react';
+import {
+  Activity,
+  CheckCircle2,
+  Clock,
+  Database,
+  Layers,
+  Loader2,
+  RefreshCw,
+  ShieldAlert,
+  TriangleAlert,
+} from 'lucide-react';
+import { api } from '../services/api';
+import type {
+  BlackboardActivityResponse,
+  BlackboardStatusResponse,
+  BlackboardSyncResponse,
+} from '../types';
+import { Badge, Button, Card, CardHeader, ErrorBanner } from './ui';
+
+function formatTs(ts: string | null): string {
+  if (!ts) return 'Never';
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return ts;
+  return d.toLocaleString();
+}
+
+function statusTone(status: string): 'default' | 'accent' | 'success' | 'warning' | 'danger' {
+  switch (status) {
+    case 'connected':
+    case 'synced':
+    case 'completed':
+      return 'success';
+    case 'cached':
+    case 'local_only':
+    case 'configured':
+    case 'configured_unverified':
+      return 'accent';
+    case 'pending_remote_transport':
+    case 'pending':
+    case 'degraded':
+    case 'partial':
+    case 'awaiting_access':
+      return 'warning';
+    case 'failed':
+    case 'error':
+    case 'connection_failed':
+      return 'danger';
+    default:
+      return 'default';
+  }
+}
+
+export function BlackboardStatusPanel() {
+  const [bbStatus, setBbStatus] = useState<BlackboardStatusResponse | null>(null);
+  const [activity, setActivity] = useState<BlackboardActivityResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [syncing, setSyncing] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [syncResult, setSyncResult] = useState<BlackboardSyncResponse | null>(null);
+  const [activeTab, setActiveTab] = useState<'executions' | 'sync_logs'>('executions');
+
+  const loadAll = useCallback(async (isInitial = false) => {
+    if (isInitial) {
+      setLoading(true);
+    } else {
+      setRefreshing(true);
+    }
+    setError(null);
+    try {
+      const [statusData, activityData] = await Promise.all([
+        api.getBlackboardStatus(false),
+        api.getBlackboardActivity(40),
+      ]);
+      setBbStatus(statusData);
+      setActivity(activityData);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to reach Blackboard status API.');
+    } finally {
+      setLoading(false);
+      setRefreshing(false);
+    }
+  }, []);
+
+  const handleProbeMcp = async () => {
+    setRefreshing(true);
+    setError(null);
+    try {
+      const [statusData, activityData] = await Promise.all([
+        api.getBlackboardStatus(true),
+        api.getBlackboardActivity(40),
+      ]);
+      setBbStatus(statusData);
+      setActivity(activityData);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Blackboard status probe failed.');
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  const handleSync = async () => {
+    setSyncing(true);
+    setError(null);
+    setSyncResult(null);
+    try {
+      const res = await api.syncBlackboard(bbStatus?.active_blackboard_id || undefined);
+      setSyncResult(res);
+      await loadAll(false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Blackboard sync failed.');
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  useEffect(() => {
+    loadAll(true);
+  }, [loadAll]);
+
+  const metricValue = (val: number | null | undefined) => (val === null || val === undefined ? '—' : String(val));
+
+  return (
+    <div className="space-y-5">
+      {/* Blackboard Status Card */}
+      <Card>
+        <CardHeader
+          title={
+            <span className="inline-flex items-center gap-2">
+              <Layers className="h-4 w-4 text-[#58a6ff]" />
+              Unified Blackboard Status
+            </span>
+          }
+          subtitle="Three separate integrations: Blackboard MCP · Supabase Persistence · Hosted Irys AI Inference"
+          action={
+            <div className="flex flex-wrap items-center gap-2">
+              <Button variant="secondary" size="sm" onClick={handleProbeMcp} disabled={refreshing || loading}>
+                <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`} />
+                Refresh &amp; Probe
+              </Button>
+              <Button variant="primary" size="sm" onClick={handleSync} disabled={syncing || loading || !bbStatus}>
+                {syncing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Clock className="h-3.5 w-3.5" />}
+                Sync Queue
+              </Button>
+            </div>
+          }
+        />
+
+        <div className="space-y-4 p-4 text-xs">
+          {error && <ErrorBanner message={error} onDismiss={() => setError(null)} />}
+
+          {loading ? (
+            <div className="flex items-center gap-2 py-4 text-[#8b949e]">
+              <Loader2 className="h-4 w-4 animate-spin" />
+              Loading live Blackboard status…
+            </div>
+          ) : !bbStatus ? (
+            <div className="flex items-center gap-2 rounded-md border border-[#30363d] bg-[#0d1117] px-3 py-3 text-[#8b949e]">
+              <TriangleAlert className="h-4 w-4 text-[#e3b341]" />
+              Disconnected — backend Blackboard status endpoint did not return data.
+            </div>
+          ) : (
+            <>
+              {/* Runtime mode & active ID */}
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                <div className="rounded-md border border-[#30363d] bg-[#0d1117] p-3">
+                  <div className="text-[11px] text-[#8b949e]">Runtime Mode</div>
+                  <div className="mt-1 flex items-center gap-2">
+                    <Badge tone={bbStatus.mode === 'deployed' ? 'accent' : 'default'}>
+                      {bbStatus.mode === 'deployed' ? 'Deployed' : 'Local'}
+                    </Badge>
+                  </div>
+                </div>
+                <div className="rounded-md border border-[#30363d] bg-[#0d1117] p-3">
+                  <div className="text-[11px] text-[#8b949e]">Active Blackboard ID</div>
+                  <div className="mt-1 font-mono text-xs text-[#e6edf3]">
+                    {bbStatus.active_blackboard_id || 'Unset'}
+                  </div>
+                </div>
+                <div className="rounded-md border border-[#30363d] bg-[#0d1117] p-3">
+                  <div className="text-[11px] text-[#8b949e]">Last Successful Sync</div>
+                  <div className="mt-1 text-xs text-[#e6edf3]">
+                    {formatTs(bbStatus.sync.last_sync_at)}
+                  </div>
+                </div>
+                <div className="rounded-md border border-[#30363d] bg-[#0d1117] p-3">
+                  <div className="text-[11px] text-[#8b949e]">Sync State</div>
+                  <div className="mt-1">
+                    <Badge tone={statusTone(bbStatus.sync.state)}>
+                      {bbStatus.sync.state.replace(/_/g, ' ')}
+                    </Badge>
+                  </div>
+                </div>
+              </div>
+
+              {/* Three explicitly separated integration cards */}
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+                <div className="rounded-md border border-[#30363d] bg-[#0d1117] p-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-[#e6edf3]">1. Blackboard MCP</span>
+                    <Badge tone={statusTone(bbStatus.blackboard_mcp.status)}>
+                      {bbStatus.blackboard_mcp.status.replace(/_/g, ' ')}
+                    </Badge>
+                  </div>
+                  <p className="mt-1.5 text-[11px] text-[#8b949e]">
+                    Transport: <code className="font-mono text-[#c9d1d9]">{bbStatus.blackboard_mcp.transport}</code>
+                    {bbStatus.blackboard_mcp.connected ? ` · ${bbStatus.blackboard_mcp.tool_count} tools` : ''}
+                  </p>
+                  <p className="mt-1 text-[11px] text-[#8b949e]">
+                    Deployment: <code className="font-mono text-[#c9d1d9]">{bbStatus.blackboard_mcp.deployment_status}</code>
+                  </p>
+                </div>
+
+                <div className="rounded-md border border-[#30363d] bg-[#0d1117] p-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1 font-semibold text-[#e6edf3]">
+                      <Database className="h-3.5 w-3.5 text-[#58a6ff]" />
+                      2. Supabase
+                    </span>
+                    <Badge tone={statusTone(bbStatus.supabase.status)}>
+                      {bbStatus.supabase.status.replace(/_/g, ' ')}
+                    </Badge>
+                  </div>
+                  <p className="mt-1.5 text-[11px] text-[#8b949e]">{bbStatus.supabase.note}</p>
+                </div>
+
+                <div className="rounded-md border border-[#30363d] bg-[#0d1117] p-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-[#e6edf3]">3. Hosted Irys AI</span>
+                    <Badge tone={statusTone(bbStatus.hosted_irys_ai.connection_state)}>
+                      {bbStatus.hosted_irys_ai.connection_state_label}
+                    </Badge>
+                  </div>
+                  <p className="mt-1.5 text-[11px] text-[#8b949e]">
+                    Separate inference API · Protocol verified:{' '}
+                    <code className="font-mono text-[#c9d1d9]">
+                      {bbStatus.hosted_irys_ai.protocol_verified ? 'yes' : 'no'}
+                    </code>
+                  </p>
+                </div>
+              </div>
+
+              {/* Real metrics only (— when unavailable) */}
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                <div className="rounded-md border border-[#21262d] bg-[#0d1117] px-3 py-2.5">
+                  <div className="text-[11px] text-[#8b949e]">Persisted Entries</div>
+                  <div className="mt-0.5 font-mono text-sm font-semibold text-[#e6edf3]">
+                    {metricValue(bbStatus.metrics.persisted_entries)}
+                  </div>
+                </div>
+                <div className="rounded-md border border-[#21262d] bg-[#0d1117] px-3 py-2.5">
+                  <div className="text-[11px] text-[#8b949e]">Open Signals</div>
+                  <div className="mt-0.5 font-mono text-sm font-semibold text-[#e6edf3]">
+                    {metricValue(bbStatus.metrics.open_signals)}
+                  </div>
+                </div>
+                <div className="rounded-md border border-[#21262d] bg-[#0d1117] px-3 py-2.5">
+                  <div className="text-[11px] text-[#8b949e]">Disputed Entries</div>
+                  <div className="mt-0.5 font-mono text-sm font-semibold text-[#e6edf3]">
+                    {metricValue(bbStatus.metrics.disputed_entries)}
+                  </div>
+                </div>
+                <div className="rounded-md border border-[#21262d] bg-[#0d1117] px-3 py-2.5">
+                  <div className="text-[11px] text-[#8b949e]">Pending Sync Ops</div>
+                  <div className="mt-0.5 font-mono text-sm font-semibold text-[#e6edf3]">
+                    {bbStatus.metrics.pending_sync_ops}
+                  </div>
+                </div>
+              </div>
+
+              {/* Security boundary note */}
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#30363d] bg-[#0d1117] px-3 py-2 text-[11px] text-[#8b949e]">
+                <span className="inline-flex items-center gap-1.5">
+                  <ShieldAlert className="h-3.5 w-3.5 text-[#e3b341]" />
+                  Auth required: <code className="font-mono text-[#c9d1d9]">{bbStatus.security.auth_required ? 'yes' : 'no (local dev)'}</code> · Rate limit: <code className="font-mono text-[#c9d1d9]">{bbStatus.security.rate_limit_per_min}/min</code> ({bbStatus.security.rate_limit_scope})
+                </span>
+                <Badge tone="warning">
+                  {bbStatus.security.multi_tenant_isolated ? 'Multi-tenant' : 'Not multi-tenant isolated'}
+                </Badge>
+              </div>
+
+              {syncResult && (
+                <div className="flex flex-wrap items-center gap-2 rounded-md border border-[#30363d] bg-[#0d1117] px-3 py-2 text-[11px] text-[#c9d1d9]">
+                  {syncResult.status === 'synced' ? (
+                    <CheckCircle2 className="h-3.5 w-3.5 text-[#3fb950]" />
+                  ) : (
+                    <TriangleAlert className="h-3.5 w-3.5 text-[#e3b341]" />
+                  )}
+                  <span>
+                    Sync result: <strong>{syncResult.status.replace(/_/g, ' ')}</strong> · synced {syncResult.synced_entries}, skipped {syncResult.skipped_duplicates} duplicate(s), {syncResult.remaining_pending} pending
+                    {syncResult.error ? ` — ${syncResult.error}` : ''}
+                  </span>
+                </div>
+              )}
+
+              {bbStatus.recent_errors.length > 0 && (
+                <div className="rounded-md border border-[#f85149]/40 bg-[#f85149]/10 p-3 text-[11px] text-[#ffa198]">
+                  <div className="font-semibold">Recent Errors / Notices</div>
+                  <ul className="mt-1 list-disc space-y-0.5 pl-4">
+                    {bbStatus.recent_errors.map((e, i) => (
+                      <li key={i}>{e}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      </Card>
+
+      {/* Persistent Analysis Activity Panel */}
+      <Card>
+        <CardHeader
+          title={
+            <span className="inline-flex items-center gap-2">
+              <Activity className="h-4 w-4 text-[#58a6ff]" />
+              Persistent Analysis Activity
+            </span>
+          }
+          subtitle="Real persisted AgentExecution audit trail and synchronization logs"
+          action={
+            <div className="flex items-center gap-1 rounded-md border border-[#30363d] bg-[#0d1117] p-0.5 text-[11px]">
+              <button
+                type="button"
+                onClick={() => setActiveTab('executions')}
+                className={`rounded px-2 py-1 ${activeTab === 'executions' ? 'bg-[#21262d] text-[#e6edf3]' : 'text-[#8b949e] hover:text-[#e6edf3]'}`}
+              >
+                Agents ({activity?.total_executions ?? 0})
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab('sync_logs')}
+                className={`rounded px-2 py-1 ${activeTab === 'sync_logs' ? 'bg-[#21262d] text-[#e6edf3]' : 'text-[#8b949e] hover:text-[#e6edf3]'}`}
+              >
+                Sync Logs ({activity?.total_sync_logs ?? 0})
+              </button>
+            </div>
+          }
+        />
+
+        <div className="p-4 text-xs">
+          {loading ? (
+            <div className="flex items-center gap-2 py-3 text-[#8b949e]">
+              <Loader2 className="h-4 w-4 animate-spin" />
+              Loading persisted activity…
+            </div>
+          ) : !activity ? (
+            <p className="text-[#8b949e]">Activity data unavailable while disconnected.</p>
+          ) : activeTab === 'executions' ? (
+            activity.executions.length === 0 ? (
+              <p className="rounded-md border border-[#30363d] bg-[#0d1117] px-3 py-4 text-center text-[#8b949e]">
+                No agent executions recorded yet. Run an analysis, code explanation, bug scan, contributions lookup, or chat query to populate real activity.
+              </p>
+            ) : (
+              <div className="divide-y divide-[#21262d] rounded-md border border-[#30363d] bg-[#0d1117]">
+                {activity.executions.map((ex) => (
+                  <div key={ex.execution_id} className="flex flex-wrap items-start justify-between gap-2 px-3 py-2.5">
+                    <div className="space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-semibold text-[#e6edf3]">{ex.agent}</span>
+                        <Badge tone={statusTone(ex.status)}>{ex.status}</Badge>
+                        <Badge tone={statusTone(ex.sync_status)}>{ex.sync_status.replace(/_/g, ' ')}</Badge>
+                      </div>
+                      <div className="text-[11px] text-[#8b949e]">
+                        <code className="font-mono text-[#c9d1d9]">{ex.repo_key}</code> · {ex.operation} · {ex.findings_count} finding(s) · {ex.duration_ms.toFixed(1)} ms
+                      </div>
+                      {ex.error && <div className="text-[11px] text-[#ffa198]">{ex.error}</div>}
+                    </div>
+                    <div className="text-right text-[11px] text-[#6e7681]">
+                      <div>{formatTs(ex.finished_at || ex.started_at)}</div>
+                      {ex.blackboard_id && <div className="font-mono">{ex.blackboard_id}</div>}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )
+          ) : activity.sync_logs.length === 0 ? (
+            <p className="rounded-md border border-[#30363d] bg-[#0d1117] px-3 py-4 text-center text-[#8b949e]">
+              No synchronization log entries recorded yet.
+            </p>
+          ) : (
+            <div className="divide-y divide-[#21262d] rounded-md border border-[#30363d] bg-[#0d1117]">
+              {activity.sync_logs.map((log, idx) => (
+                <div key={`${log.timestamp}-${idx}`} className="flex flex-wrap items-start justify-between gap-2 px-3 py-2">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <Badge tone={log.level === 'error' ? 'danger' : log.level === 'warning' ? 'warning' : 'accent'}>
+                        {log.level}
+                      </Badge>
+                      <code className="font-mono text-[11px] text-[#e6edf3]">{log.event}</code>
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-[#8b949e]">{log.detail}</p>
+                  </div>
+                  <span className="text-[11px] text-[#6e7681]">{formatTs(log.timestamp)}</span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </Card>
+    </div>
+  );
+}

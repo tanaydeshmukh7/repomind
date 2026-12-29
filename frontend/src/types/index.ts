@@ -336,3 +336,104 @@ export interface IntegrationStatus {
     description: string;
   }[];
 }
+
+export interface AgentExecutionItem {
+  execution_id: string;
+  agent: string;
+  repo_key: string;
+  blackboard_id: string | null;
+  operation: string;
+  status: 'completed' | 'cached' | 'failed' | 'skipped';
+  findings_count: number;
+  persisted: boolean;
+  sync_status: 'synced' | 'local_only' | 'pending' | 'failed' | 'skipped';
+  provider: string;
+  error: string | null;
+  started_at: string;
+  finished_at: string | null;
+  duration_ms: number;
+}
+
+export interface SyncLogItem {
+  timestamp: string;
+  level: 'info' | 'warning' | 'error';
+  event: string;
+  blackboard_id: string | null;
+  detail: string;
+}
+
+export interface BlackboardStatusResponse {
+  mode: 'local' | 'deployed';
+  active_blackboard_id: string | null;
+  blackboard_mcp: {
+    enabled: boolean;
+    status: string;
+    connected: boolean;
+    transport: string;
+    deployment_status: string;
+    tool_count: number;
+    error: string | null;
+  };
+  local_blackboard: {
+    status: string;
+    available: boolean;
+    transport: string;
+  };
+  supabase: {
+    configured: boolean;
+    status: string;
+    tables: string[];
+    note: string;
+  };
+  hosted_irys_ai: {
+    connection_state: IrysConnectionState;
+    connection_state_label: string;
+    api_key_set: boolean;
+    base_url_set: boolean;
+    protocol_verified: boolean;
+    portal_url: string;
+  };
+  sync: {
+    state: string;
+    last_sync_at: string | null;
+    pending_ops: number;
+    synced_ops: number;
+    failed_ops: number;
+    conflict_count: number;
+    last_error: string | null;
+  };
+  metrics: {
+    persisted_entries: number | null;
+    open_signals: number | null;
+    disputed_entries: number | null;
+    pending_sync_ops: number;
+  };
+  recent_errors: string[];
+  security: {
+    auth_required: boolean;
+    auth_configured: boolean;
+    rate_limit_per_min: number;
+    rate_limit_scope: string;
+    multi_tenant_isolated: boolean;
+    production_ready: boolean;
+  };
+}
+
+export interface BlackboardActivityResponse {
+  executions: AgentExecutionItem[];
+  sync_logs: SyncLogItem[];
+  total_executions: number;
+  total_sync_logs: number;
+  pending_sync_ops: number;
+}
+
+export interface BlackboardSyncResponse {
+  status: string;
+  synced_entries: number;
+  skipped_duplicates: number;
+  conflicts: Record<string, unknown>[];
+  failed_ops: number;
+  remaining_pending: number;
+  error: string | null;
+  sync_status: BlackboardStatusResponse['sync'];
+}

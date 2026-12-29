@@ -21,6 +21,7 @@ import {
   ErrorBanner,
   LoadingBlock,
 } from '../components/ui';
+import { BlackboardStatusPanel } from '../components/BlackboardStatusPanel';
 
 function irysStateTone(state?: IrysConnectionState): 'default' | 'accent' | 'success' | 'warning' | 'danger' {
   switch (state) {
@@ -179,6 +180,8 @@ export function SettingsPage() {
       </div>
 
       {/* Dedicated Irys Integration Information Panel */}
+      <BlackboardStatusPanel />
+
       <Card>
         <CardHeader
           title={

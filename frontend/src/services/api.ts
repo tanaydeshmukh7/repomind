@@ -1,5 +1,8 @@
 import type {
   AnalyzeRepoResponse,
+  BlackboardActivityResponse,
+  BlackboardStatusResponse,
+  BlackboardSyncResponse,
   BugScanResponse,
   ChatResponse,
   CompareResponse,
@@ -114,5 +117,21 @@ export const api = {
     request<CompareResponse>('/api/compare', {
       method: 'POST',
       body: JSON.stringify(payload),
+    }),
+
+  getBlackboardStatus: (probeMcp = true) => {
+    const params = new URLSearchParams({ probe_mcp: String(probeMcp) });
+    return request<BlackboardStatusResponse>(`/api/blackboard/status?${params.toString()}`);
+  },
+
+  getBlackboardActivity: (limit = 50) => {
+    const params = new URLSearchParams({ limit: String(limit) });
+    return request<BlackboardActivityResponse>(`/api/blackboard/activity?${params.toString()}`);
+  },
+
+  syncBlackboard: (blackboardId?: string) =>
+    request<BlackboardSyncResponse>('/api/blackboard/sync', {
+      method: 'POST',
+      body: JSON.stringify(blackboardId ? { blackboard_id: blackboardId } : {}),
     }),
 };
