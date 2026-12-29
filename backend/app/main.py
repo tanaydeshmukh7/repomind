@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
+from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel
 
 from app.agents.blackboard import SwarmBlackboard
 from app.agents.swarm import (
@@ -18,6 +21,8 @@ from app.agents.swarm import (
 )
 from app.ai import LocalHeuristicProvider, get_integration_status
 from app.analyzer import select_relevant_files
+from app.blackboard.base import BlackboardError
+from app.blackboard.service import get_blackboard_service
 from app.config import get_settings
 from app.github import GitHubClient, GitHubError, canonical_repo_key, parse_github_url
 from app.irys_adapter import (
@@ -25,6 +30,7 @@ from app.irys_adapter import (
     compute_response_quality_score,
     compute_source_accuracy,
 )
+from app.security import SecurityMiddleware
 from app.schemas.models import (
     AnalyzeRepoRequest,
     AnalyzeRepoResponse,
@@ -45,13 +51,25 @@ from app.schemas.models import (
 )
 
 settings = get_settings()
+logger = logging.getLogger("repomind.api")
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    current = get_settings()
+    current.validate_startup()
+    yield
+
 
 app = FastAPI(
     title=settings.app_name,
     version=settings.app_version,
     description="AI-powered GitHub repository intelligence backend with a Stateful Swarm Blackboard architecture.",
+    lifespan=lifespan,
 )
 
+# Register SecurityMiddleware inside CORSMiddleware so CORS headers apply to 401/429/503 responses.
+app.add_middleware(SecurityMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins,
@@ -59,6 +77,10 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+class BlackboardSyncRequest(BaseModel):
+    blackboard_id: Optional[str] = None
 
 github = GitHubClient()
 research_agent = RepositoryResearchAgent()
@@ -71,6 +93,18 @@ synthesis_agent = ResponseSynthesisAgent()
 @app.exception_handler(GitHubError)
 async def github_error_handler(_, exc: GitHubError) -> JSONResponse:
     return JSONResponse(status_code=exc.status_code, content={"detail": exc.message})
+
+
+@app.exception_handler(BlackboardError)
+async def blackboard_error_handler(_, exc: BlackboardError) -> JSONResponse:
+    status_code = 400 if exc.code in ("invalid_id", "invalid_input") else 503 if exc.code == "pending_remote_transport" else 500
+    return JSONResponse(status_code=status_code, content={"detail": exc.message})
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(_, exc: Exception) -> JSONResponse:
+    logger.exception("Unhandled server exception: %s", type(exc).__name__)
+    return JSONResponse(status_code=500, content={"detail": "An unexpected internal error occurred."})
 
 
 @app.get("/api/health")
@@ -105,7 +139,10 @@ async def analyze_repository(payload: AnalyzeRepoRequest) -> AnalyzeRepoResponse
 
     bb = SwarmBlackboard(repo_key)
     bb.next_iteration()
-    stats, architecture, brief, provider_used, fallback_reason = await research_agent.run(bb, metadata, tree, readme)
+    bridge = await get_blackboard_service().build_bridge(repo_key)
+    stats, architecture, brief, provider_used, fallback_reason = await research_agent.run(
+        bb, metadata, tree, readme, unified_bridge=bridge
+    )
     bb.save()
     await bb.sync_to_supabase()
 
@@ -144,8 +181,9 @@ async def explain_code(payload: ExplainRequest) -> ExplainResponse:
     if payload.force_refresh or not bb.get_cached_explanation(file_obj.path, file_obj.sha, payload.level, payload.symbol):
         bb.next_iteration()
 
+    bridge = await get_blackboard_service().build_bridge(repo_key)
     result, provider_used, cached, fallback_reason = await analysis_agent.run(
-        bb, file_obj, payload.level, payload.symbol, force_refresh=payload.force_refresh
+        bb, file_obj, payload.level, payload.symbol, force_refresh=payload.force_refresh, unified_bridge=bridge
     )
     bb.save()
     await bb.sync_to_supabase()
@@ -188,10 +226,11 @@ async def scan_bugs(payload: BugScanRequest) -> BugScanResponse:
     last_provider = "local"
     last_fallback: Optional[str] = None
 
+    bridge = await get_blackboard_service().build_bridge(repo_key)
     for fp in file_paths[:8]:
         file_obj = await github.fetch_file(owner, repo, fp)
         findings, was_cached, provider_used, fb = await bug_agent.run(
-            bb, file_obj, force_refresh=payload.force_refresh
+            bb, file_obj, force_refresh=payload.force_refresh, unified_bridge=bridge
         )
         all_findings.extend(findings)
         if was_cached:
@@ -241,7 +280,10 @@ async def get_contributions(
 
     bb = SwarmBlackboard(repo_key)
     bb.next_iteration()
-    ideas, roadmap, provider_used, fallback_reason = await contribution_agent.run(bb, metadata, tree, issues)
+    bridge = await get_blackboard_service().build_bridge(repo_key)
+    ideas, roadmap, provider_used, fallback_reason = await contribution_agent.run(
+        bb, metadata, tree, issues, unified_bridge=bridge
+    )
     bb.save()
     await bb.sync_to_supabase()
 
@@ -276,8 +318,9 @@ async def repository_chat(payload: ChatRequest) -> ChatResponse:
 
     bb = SwarmBlackboard(repo_key)
     bb.next_iteration()
+    bridge = await get_blackboard_service().build_bridge(repo_key)
     reply, sources, code_example, provider_used, verification, trace, fallback_reason = await synthesis_agent.run(
-        bb, metadata, payload.message, fetched, payload.history
+        bb, metadata, payload.message, fetched, payload.history, unified_bridge=bridge
     )
     bb.save()
     await bb.sync_to_supabase()
@@ -305,6 +348,29 @@ async def get_swarm_state(repo_url: str = Query(..., description="GitHub repo UR
         "summary": bb.summary(),
         "synthesis_packet": bb.build_synthesis_packet(),
     }
+
+
+@app.get("/api/blackboard/status")
+async def get_blackboard_status(
+    probe_mcp: bool = Query(True, description="Whether to probe local stdio MCP health when enabled"),
+) -> Dict[str, Any]:
+    """Return real health & metrics for Blackboard MCP, Supabase, and hosted Irys AI separately."""
+    return await get_blackboard_service().get_status(probe_mcp=probe_mcp)
+
+
+@app.get("/api/blackboard/activity")
+async def get_blackboard_activity(
+    limit: int = Query(50, ge=1, le=200, description="Maximum number of recent records to return"),
+) -> Dict[str, Any]:
+    """Return real persisted AgentExecution and sync activity records."""
+    return get_blackboard_service().get_activity(limit=limit)
+
+
+@app.post("/api/blackboard/sync")
+async def sync_blackboard(payload: Optional[BlackboardSyncRequest] = None) -> Dict[str, Any]:
+    """Invoke SyncManager.flush_pending() and return the real synchronization outcome."""
+    bb_id = payload.blackboard_id if payload else None
+    return await get_blackboard_service().trigger_sync(blackboard_id=bb_id)
 
 
 @app.get("/api/irys/status")
