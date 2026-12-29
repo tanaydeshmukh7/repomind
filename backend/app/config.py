@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import os
+import shlex
 from functools import lru_cache
 from pathlib import Path
-from typing import List
+from typing import List, Literal
 
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -22,6 +25,7 @@ class Settings(BaseSettings):
     app_name: str = "RepoMind API"
     app_version: str = "1.0.0"
     app_env: str = "development"
+    repo_mind_mode: Literal["local", "deployed"] = "local"
     allowed_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
     port: int = 8000
 
@@ -42,19 +46,54 @@ class Settings(BaseSettings):
     gemini_api_key: str = ""
     gemini_model: str = "gemini-2.0-flash"
 
-    # Irys AI / Stateful Swarms (kept integration-pending until official API docs & credentials are verified)
+    # Irys AI / Stateful Swarms hosted inference (kept integration-pending until verified)
     irys_api_key: str = ""
     irys_api_base_url: str = ""
     irys_model: str = ""
     irys_protocol_verified: bool = False
     irys_swarm_mode: str = "local_blackboard"
 
-    # Supabase persistence (optional)
+    # Blackboard MCP (separate integration from hosted Irys AI inference & Supabase)
+    blackboard_mcp_enabled: bool = True
+    blackboard_mcp_command: str = "npx"
+    blackboard_mcp_args: str = "--yes @iqidis/blackboard-mcp"
+    blackboard_mcp_project_dir: str = ""
+    blackboard_default_id: str = ""
+    blackboard_remote_transport_url: str = ""
+    blackboard_timeout_seconds: float = Field(default=15.0, gt=0.0, le=120.0)
+    max_sync_retries: int = Field(default=2, ge=0, le=10)
+
+    # API security & rate limiting
+    api_auth_token: str = ""
+    api_rate_limit_per_min: int = Field(default=60, ge=0, le=10000)
+
+    # Supabase persistence (optional, separate integration)
     supabase_url: str = ""
     supabase_service_role_key: str = ""
 
     # Local persistent blackboard storage
     blackboard_dir: str = "data/blackboards"
+    unified_blackboard_dir: str = "data/unified_blackboards"
+
+    @field_validator("repo_mind_mode", mode="before")
+    @classmethod
+    def _normalize_mode(cls, value: str) -> str:
+        raw = str(value or "local").strip().lower()
+        if raw not in ("local", "deployed"):
+            raise ValueError("REPO_MIND_MODE must be 'local' or 'deployed'.")
+        return raw
+
+    @property
+    def is_production(self) -> bool:
+        return self.app_env.strip().lower() == "production" or self.repo_mind_mode == "deployed"
+
+    @property
+    def auth_required(self) -> bool:
+        return self.is_production or bool(self.api_auth_token.strip())
+
+    @property
+    def auth_configured(self) -> bool:
+        return bool(self.api_auth_token.strip())
 
     @property
     def cors_origins(self) -> List[str]:
@@ -69,12 +108,42 @@ class Settings(BaseSettings):
         return path
 
     @property
+    def unified_blackboard_path(self) -> Path:
+        raw = Path(self.unified_blackboard_dir)
+        path = raw if raw.is_absolute() else BACKEND_ROOT / raw
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    @property
+    def parsed_mcp_args(self) -> List[str]:
+        raw = (self.blackboard_mcp_args or "").strip()
+        if not raw:
+            return ["--yes", "@iqidis/blackboard-mcp"]
+        return [part.strip('"').strip("'") for part in shlex.split(raw, posix=(os.name != "nt"))]
+
+    @property
+    def mcp_project_dir_path(self) -> Path | None:
+        raw = (self.blackboard_mcp_project_dir or "").strip()
+        if not raw:
+            return None
+        p = Path(raw)
+        return p if p.is_absolute() else BACKEND_ROOT / p
+
+    @property
     def supabase_configured(self) -> bool:
         return bool(self.supabase_url.strip() and self.supabase_service_role_key.strip())
 
     @property
     def irys_configured(self) -> bool:
         return bool(self.irys_api_key.strip() and self.irys_api_base_url.strip())
+
+    def validate_startup(self) -> None:
+        """Fail closed when running in production/deployed mode without API_AUTH_TOKEN."""
+        if self.is_production and not self.auth_configured:
+            raise RuntimeError(
+                "Production/deployed mode requires API_AUTH_TOKEN to be configured. "
+                "Refusing to start unauthenticated."
+            )
 
 
 @lru_cache

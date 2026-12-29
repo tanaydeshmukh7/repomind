@@ -19,6 +19,7 @@ frontend/.env
 
 # Local runtime blackboard artifacts
 backend/data/blackboards/*.json
+backend/data/unified_blackboards/
 
 # OS / IDE
 .DS_Store
