@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from typing import Any, Dict, List, Optional
 
 from app.agents.blackboard import SwarmBlackboard
@@ -13,6 +14,8 @@ from app.analyzer import (
     generate_local_contributions,
     run_static_bug_checks,
 )
+from app.blackboard.agent_bridge import AgentBlackboardBridge
+from app.blackboard.models import EntryInput, EvidenceReference, utc_now_iso
 from app.schemas.models import (
     ArchitectureSummary,
     BugFinding,
@@ -50,7 +53,13 @@ class RepositoryResearchAgent:
         readme: str,
         *,
         provider: Optional[BaseAIProvider] = None,
+        unified_bridge: Optional[AgentBlackboardBridge] = None,
     ) -> tuple[Dict[str, Any], ArchitectureSummary, str, str, Optional[str]]:
+        started_perf = time.perf_counter()
+        started_at = utc_now_iso()
+        if unified_bridge is not None:
+            await unified_bridge.read_context()
+
         stats = compute_repo_stats(tree, metadata)
         arch = build_architecture_summary(tree, metadata)
 
@@ -96,12 +105,98 @@ class RepositoryResearchAgent:
             f"{metadata.description or 'Inspect the File Explorer and AI Explainer to trace core modules.'}"
         )
 
+        brief_verif = "ai_suggestion" if llm_brief else "heuristic_suggestion"
         bb.add_record(
             kind="synthesis",
             agent=self.name,
             summary=brief[:320],
-            verification_status="ai_suggestion" if llm_brief else "heuristic_suggestion",
+            verification_status=brief_verif,  # type: ignore[arg-type]
         )
+
+        if unified_bridge is not None:
+            doc_id = None
+            if readme.strip():
+                doc_id = await unified_bridge.ensure_document(
+                    f"{metadata.repo_key}:README.md",
+                    readme[:20000],
+                )
+            meta_doc_id = await unified_bridge.ensure_document(
+                f"{metadata.repo_key}:metadata.json",
+                (
+                    f"# Repository Metadata\n"
+                    f"Full Name: {metadata.full_name}\n"
+                    f"Language: {metadata.language or 'Mixed'}\n"
+                    f"Pattern: {arch.pattern}\n"
+                    f"Files: {stats['total_files']} ({stats['code_files']} code, {stats['test_files']} tests, {stats['doc_files']} docs)\n"
+                    f"Frameworks: {', '.join(arch.frameworks) or 'None'}\n"
+                    f"Entry points: {', '.join(arch.entry_points) or 'None'}\n"
+                ),
+                sections=["Repository Metadata"],
+            )
+            now_ts = utc_now_iso()
+            entries_to_persist: List[EntryInput] = [
+                EntryInput(
+                    type="observation",
+                    label=f"Architecture: {arch.pattern}"[:60],
+                    content=(
+                        f"{metadata.full_name}: {stats['total_files']} files across {stats['total_directories']} dirs. "
+                        f"Pattern: {arch.pattern}. Frameworks: {', '.join(arch.frameworks) or 'none'}."
+                    ),
+                    source=EvidenceReference(
+                        document=meta_doc_id or doc_id,
+                        section="Repository Metadata",
+                        evidence=f"entry_points={', '.join(arch.entry_points[:4]) or 'none'}",
+                        source_file="README.md" if readme.strip() else None,
+                    ),
+                    confidence=0.9,
+                    tags=["research", "architecture", metadata.repo_key],
+                    verification_status="verified_static",
+                    external_id=f"{metadata.repo_key}:research:arch:{stats['total_files']}",
+                    metadata={"repo_key": metadata.repo_key, "timestamp": now_ts},
+                ),
+                EntryInput(
+                    type="analysis",
+                    label=f"Brief: {metadata.name}"[:60],
+                    content=brief[:1500],
+                    source=EvidenceReference(document=doc_id or meta_doc_id, source_file="README.md" if readme.strip() else None),
+                    confidence=0.72 if llm_brief else 0.55,
+                    tags=["research", "summary", metadata.repo_key],
+                    verification_status=brief_verif,  # type: ignore[arg-type]
+                    external_id=f"{metadata.repo_key}:research:brief:{provider_used}",
+                    metadata={"repo_key": metadata.repo_key, "timestamp": now_ts},
+                ),
+            ]
+            if not readme.strip():
+                entries_to_persist.append(
+                    EntryInput(
+                        type="gap",
+                        label="Missing README documentation",
+                        content=f"No README content was found for {metadata.full_name}.",
+                        source=EvidenceReference(document=meta_doc_id),
+                        confidence=0.95,
+                        tags=["research", "docs", "gap", metadata.repo_key],
+                        verification_status="verified_static",
+                        external_id=f"{metadata.repo_key}:gap:missing-readme",
+                        metadata={"repo_key": metadata.repo_key, "timestamp": now_ts},
+                    )
+                )
+            persisted, sync_status, sync_err = await unified_bridge.persist_entries(
+                entries_to_persist,
+                worker_id=self.name,
+            )
+            unified_bridge.record_execution(
+                agent=self.name,
+                repo_key=metadata.repo_key,
+                operation="analyze_repository",
+                status="completed",
+                findings_count=len(entries_to_persist),
+                persisted=persisted,
+                sync_status=sync_status,
+                provider=provider_used,
+                started_perf=started_perf,
+                started_at=started_at,
+                error=sync_err,
+            )
         return stats, arch, brief, provider_used, fallback_reason
 
 
@@ -119,10 +214,29 @@ class CodeAnalysisAgent:
         force_refresh: bool = False,
         *,
         provider: Optional[BaseAIProvider] = None,
+        unified_bridge: Optional[AgentBlackboardBridge] = None,
     ) -> tuple[Dict[str, Any], str, bool, Optional[str]]:
+        started_perf = time.perf_counter()
+        started_at = utc_now_iso()
+        if unified_bridge is not None:
+            await unified_bridge.read_context()
+
         if not force_refresh:
             cached = bb.get_cached_explanation(file_obj.path, file_obj.sha, level, symbol)
             if cached:
+                if unified_bridge is not None:
+                    unified_bridge.record_execution(
+                        agent=self.name,
+                        repo_key=file_obj.repo_key,
+                        operation=f"explain:{file_obj.path}",
+                        status="cached",
+                        findings_count=0,
+                        persisted=False,
+                        sync_status="skipped",
+                        provider=cached.get("provider", "local"),
+                        started_perf=started_perf,
+                        started_at=started_at,
+                    )
                 return cached, cached.get("provider", "local"), True, cached.get("fallback_reason")
 
         deps = extract_dependencies(file_obj.path, file_obj.content)
@@ -235,6 +349,40 @@ class CodeAnalysisAgent:
             source_sha=file_obj.sha,
             verification_status=result["verification_status"],  # type: ignore[arg-type]
         )
+        if unified_bridge is not None:
+            is_ai = result["verification_status"] == "ai_suggestion"
+            entry = EntryInput(
+                type="analysis",
+                label=f"Explain {file_obj.name}"[:60],
+                content=(
+                    f"{result['purpose']} {result['summary']} "
+                    f"Dependencies: {', '.join(deps[:10]) or 'none'}."
+                )[:1800],
+                source=EvidenceReference(
+                    source_file=file_obj.path,
+                    source_sha=file_obj.sha,
+                    evidence=f"sha:{file_obj.sha[:7]} lines:{file_obj.lines} level:{level}",
+                ),
+                confidence=0.72 if is_ai else 0.6,
+                tags=["explain", level, file_obj.repo_key],
+                verification_status=result["verification_status"],  # type: ignore[arg-type]
+                external_id=f"{file_obj.repo_key}:explain:{file_obj.path}:{file_obj.sha[:12]}:{level}:{symbol or 'file'}",
+                metadata={"repo_key": file_obj.repo_key, "dependencies": deps[:20], "timestamp": utc_now_iso()},
+            )
+            persisted, sync_status, sync_err = await unified_bridge.persist_entries([entry], worker_id=self.name)
+            unified_bridge.record_execution(
+                agent=self.name,
+                repo_key=file_obj.repo_key,
+                operation=f"explain:{file_obj.path}",
+                status="completed",
+                findings_count=1,
+                persisted=persisted,
+                sync_status=sync_status,
+                provider=result["provider"],
+                started_perf=started_perf,
+                started_at=started_at,
+                error=sync_err,
+            )
         return result, result["provider"], False, ai_res.fallback_reason
 
 
@@ -250,10 +398,29 @@ class BugDetectionAgent:
         force_refresh: bool = False,
         *,
         provider: Optional[BaseAIProvider] = None,
+        unified_bridge: Optional[AgentBlackboardBridge] = None,
     ) -> tuple[List[BugFinding], bool, str, Optional[str]]:
+        started_perf = time.perf_counter()
+        started_at = utc_now_iso()
+        if unified_bridge is not None:
+            await unified_bridge.read_context()
+
         if not force_refresh:
             cached = bb.get_cached_bugs(file_obj.path, file_obj.sha)
             if cached is not None:
+                if unified_bridge is not None:
+                    unified_bridge.record_execution(
+                        agent=self.name,
+                        repo_key=file_obj.repo_key,
+                        operation=f"bug_scan:{file_obj.path}",
+                        status="cached",
+                        findings_count=len(cached),
+                        persisted=False,
+                        sync_status="skipped",
+                        provider="cache",
+                        started_perf=started_perf,
+                        started_at=started_at,
+                    )
                 return [BugFinding(**item) for item in cached], True, "cache", None
 
         findings = run_static_bug_checks(file_obj.path, file_obj.content)
@@ -309,6 +476,51 @@ class BugDetectionAgent:
             source_sha=file_obj.sha,
             verification_status="verified_static" if any(f.verification_status == "verified_static" for f in findings) else "heuristic_suggestion",
         )
+        if unified_bridge is not None:
+            now_ts = utc_now_iso()
+            bug_entries: List[EntryInput] = []
+            for f in findings:
+                conf = 0.95 if f.verification_status == "verified_static" else 0.65 if f.verification_status == "ai_suggestion" else 0.55
+                lrange = f"L{f.line_start}" + (f"-L{f.line_end}" if f.line_end else "")
+                bug_entries.append(
+                    EntryInput(
+                        type="observation" if f.verification_status == "verified_static" else "analysis",
+                        label=f"[{f.severity}] {f.title}"[:60],
+                        content=f"{f.title} ({f.file_path} {lrange}): {f.explanation} Suggestion: {f.suggestion}"[:1800],
+                        source=EvidenceReference(
+                            source_file=f.file_path,
+                            source_sha=file_obj.sha,
+                            line_range=lrange,
+                            evidence=f.snippet or lrange,
+                        ),
+                        confidence=conf,
+                        tags=["bug", f.severity, f.verification_status, file_obj.repo_key],
+                        verification_status=f.verification_status,
+                        external_id=f"{file_obj.repo_key}:bug:{f.id}:{file_obj.sha[:12]}",
+                        metadata={"repo_key": file_obj.repo_key, "severity": f.severity, "category": f.category, "timestamp": now_ts},
+                    )
+                )
+            persisted, sync_status, sync_err = await unified_bridge.persist_entries(bug_entries, worker_id=self.name)
+            high_findings = [f for f in findings if f.severity == "high"]
+            if high_findings:
+                await unified_bridge.persist_signal(
+                    "convergence_gap",
+                    f"Investigate {len(high_findings)} high-severity finding(s) in {file_obj.path} (sha:{file_obj.sha[:7]}).",
+                    priority="high",
+                )
+            unified_bridge.record_execution(
+                agent=self.name,
+                repo_key=file_obj.repo_key,
+                operation=f"bug_scan:{file_obj.path}",
+                status="completed",
+                findings_count=len(findings),
+                persisted=persisted,
+                sync_status=sync_status,
+                provider=ai_res.provider_used,
+                started_perf=started_perf,
+                started_at=started_at,
+                error=sync_err,
+            )
         return findings, False, ai_res.provider_used, ai_res.fallback_reason
 
 
@@ -325,7 +537,12 @@ class ContributionRecommendationAgent:
         issues: List[GitHubIssue],
         *,
         provider: Optional[BaseAIProvider] = None,
+        unified_bridge: Optional[AgentBlackboardBridge] = None,
     ) -> tuple[List[ContributionIdea], List[RoadmapStep], str, Optional[str]]:
+        started_perf = time.perf_counter()
+        started_at = utc_now_iso()
+        if unified_bridge is not None:
+            await unified_bridge.read_context()
         stats = compute_repo_stats(tree, metadata)
         local_ideas, local_roadmap = generate_local_contributions(metadata, tree, stats)
         blob_paths = [n.path for n in tree if n.type == "blob"]
@@ -399,6 +616,55 @@ class ContributionRecommendationAgent:
             summary=f"Identified {len(issues)} open issue(s) ({sum(1 for i in issues if i.is_beginner_friendly)} beginner-friendly) and {len(ideas)} contribution idea(s) via {provider_used}.",
             verification_status=verif,  # type: ignore[arg-type]
         )
+        if unified_bridge is not None:
+            now_ts = utc_now_iso()
+            contrib_entries: List[EntryInput] = []
+            for idea in ideas:
+                contrib_entries.append(
+                    EntryInput(
+                        type="strategy",
+                        label=f"Contrib: {idea.title}"[:60],
+                        content=f"[{idea.difficulty}/{idea.impact}] {idea.title}: {idea.rationale} Targets: {', '.join(idea.target_files) or 'repo-wide'}"[:1600],
+                        source=EvidenceReference(
+                            source_file=idea.target_files[0] if idea.target_files else None,
+                            evidence=f"category={idea.category} difficulty={idea.difficulty}",
+                        ),
+                        confidence=0.72 if idea.verification_status == "ai_suggestion" else 0.6,
+                        tags=["contribution", idea.difficulty, metadata.repo_key],
+                        verification_status=idea.verification_status,
+                        external_id=f"{metadata.repo_key}:contrib:{idea.title.lower().strip()[:64]}",
+                        metadata={"repo_key": metadata.repo_key, "target_files": idea.target_files, "timestamp": now_ts},
+                    )
+                )
+            for issue in issues[:5]:
+                if issue.html_url:
+                    contrib_entries.append(
+                        EntryInput(
+                            type="observation",
+                            label=f"Issue #{issue.number}: {issue.title}"[:60],
+                            content=f"GitHub issue #{issue.number} ({issue.difficulty}): {issue.title}. URL: {issue.html_url}",
+                            source=EvidenceReference(evidence=issue.html_url),
+                            confidence=0.95,
+                            tags=["issue", issue.difficulty, metadata.repo_key],
+                            verification_status="verified_static",
+                            external_id=f"{metadata.repo_key}:issue:{issue.number}",
+                            metadata={"repo_key": metadata.repo_key, "html_url": issue.html_url, "timestamp": now_ts},
+                        )
+                    )
+            persisted, sync_status, sync_err = await unified_bridge.persist_entries(contrib_entries, worker_id=self.name)
+            unified_bridge.record_execution(
+                agent=self.name,
+                repo_key=metadata.repo_key,
+                operation="contributions",
+                status="completed",
+                findings_count=len(contrib_entries),
+                persisted=persisted,
+                sync_status=sync_status,
+                provider=provider_used,
+                started_perf=started_perf,
+                started_at=started_at,
+                error=sync_err,
+            )
         return ideas, roadmap, provider_used, ai_res.fallback_reason
 
 
@@ -416,7 +682,24 @@ class ResponseSynthesisAgent:
         history: List[ChatMessageInput],
         *,
         provider: Optional[BaseAIProvider] = None,
+        unified_bridge: Optional[AgentBlackboardBridge] = None,
     ) -> tuple[str, List[SourceReference], Optional[str], str, str, List[str], Optional[str]]:
+        started_perf = time.perf_counter()
+        started_at = utc_now_iso()
+        prior_synthesis = await unified_bridge.read_synthesis() if unified_bridge is not None else None
+        confirmed_prior = (
+            [e for e in prior_synthesis.must_include_entries if e.verification_status == "verified_static"]
+            if prior_synthesis
+            else []
+        )
+        suggested_prior = (
+            [e for e in prior_synthesis.must_include_entries if e.verification_status != "verified_static"]
+            if prior_synthesis
+            else []
+        )
+        disputed_prior = prior_synthesis.disputed_entries if prior_synthesis else []
+        signals_prior = prior_synthesis.open_signals if prior_synthesis else []
+
         fetched_by_path = {f.path: f for f in fetched_files}
         default_sources: List[SourceReference] = [
             SourceReference(
@@ -433,6 +716,12 @@ class ResponseSynthesisAgent:
             f"SwarmBlackboard: reused {len(bb.analyzed_files)} cached file analysis record(s)",
             f"ResponseSynthesisAgent: grounded prompt in {len(fetched_files)} fetched GitHub file(s)",
         ]
+        if prior_synthesis is not None:
+            trace.append(
+                f"UnifiedBlackboard: retrieved {len(confirmed_prior)} confirmed fact(s), "
+                f"{len(suggested_prior)} suggestion(s), {len(disputed_prior)} disputed entry/entries, "
+                f"{len(signals_prior)} open signal(s)"
+            )
 
         packet = bb.build_synthesis_packet()
         file_context = "\n\n".join(
@@ -441,17 +730,30 @@ class ResponseSynthesisAgent:
         )
         history_text = "\n".join(f"{m.role.upper()}: {m.content[:400]}" for m in history[-6:])
 
+        prior_block = ""
+        if prior_synthesis is not None:
+            confirmed_lines = "\n".join(f"- [CONFIRMED] {e.id}: {e.content[:220]}" for e in confirmed_prior[:6]) or "- None"
+            suggested_lines = "\n".join(f"- [SUGGESTION] {e.id}: {e.content[:220]}" for e in suggested_prior[:6]) or "- None"
+            signal_lines = "\n".join(f"- [OPEN SIGNAL {s.priority}] {s.content[:180]}" for s in signals_prior[:4]) or "- None"
+            prior_block = (
+                f"\nPrior verified facts from Blackboard:\n{confirmed_lines}\n"
+                f"Prior AI/heuristic suggestions:\n{suggested_lines}\n"
+                f"Unresolved signals:\n{signal_lines}\n"
+            )
+
         sys_prompt = (
             f"You are RepoMind, an AI assistant answering questions about {metadata.full_name}. "
             "Respond strictly as JSON matching: "
             '{"reply": string, "cited_files": [{"file_path": string, "reason": string, "line_hint": integer|null}], '
             '"code_example": string|null}. '
             "Ground every claim in the provided repository files and blackboard synthesis packet. "
+            "Clearly distinguish confirmed static facts from AI/heuristic suggestions. "
             "Only cite file_path values that appear verbatim in the provided Repository files section."
         )
         user_prompt = (
             f"Blackboard snapshot: {packet['snapshot']}\n"
             f"Recent blackboard findings: {len(packet['findings'])} findings, {len(packet['analyses'])} file analyses.\n"
+            f"{prior_block}"
             f"Conversation history:\n{history_text or 'None'}\n\n"
             f"Repository files:\n{file_context or 'No specific source files matched.'}\n\n"
             f"User question: {message}"
@@ -534,6 +836,17 @@ class ResponseSynthesisAgent:
                 snippet_lines = primary.content.splitlines()[:20]
                 code_example = "\n".join(snippet_lines)
 
+            if prior_synthesis is not None and (confirmed_prior or suggested_prior or disputed_prior or signals_prior):
+                lines_out.extend(["", "**Shared Blackboard Context:**"])
+                if confirmed_prior:
+                    lines_out.append(f"- **Confirmed facts ({len(confirmed_prior)}):** " + "; ".join(e.label or e.content[:80] for e in confirmed_prior[:3]))
+                if suggested_prior:
+                    lines_out.append(f"- **AI/heuristic suggestions ({len(suggested_prior)}):** " + "; ".join(e.label or e.content[:80] for e in suggested_prior[:3]))
+                if disputed_prior:
+                    lines_out.append(f"- **Disputed entries requiring review ({len(disputed_prior)}):** " + "; ".join(e.id for e in disputed_prior[:3]))
+                if signals_prior:
+                    lines_out.append(f"- **Open signals ({len(signals_prior)}):** " + "; ".join(s.content[:80] for s in signals_prior[:2]))
+
             if ai_res.fallback_reason:
                 lines_out.extend(["", f"*{ai_res.fallback_reason}*"])
             else:
@@ -550,4 +863,32 @@ class ResponseSynthesisAgent:
             summary=f"Answered chat query grounded in {len(sources)} file(s): {message[:100]}",
             verification_status=verification,  # type: ignore[arg-type]
         )
+        if unified_bridge is not None:
+            syn_entry = EntryInput(
+                type="analysis",
+                label=f"Chat synthesis: {message[:40]}"[:60],
+                content=f"Q: {message[:300]}\nA: {reply[:1200]}",
+                source=EvidenceReference(
+                    source_file=sources[0].file_path if sources else None,
+                    evidence=f"sources={len(sources)} confirmed_prior={len(confirmed_prior)} disputed={len(disputed_prior)}",
+                ),
+                confidence=0.75 if verification == "ai_suggestion" else 0.6,
+                tags=["chat", "synthesis", metadata.repo_key],
+                verification_status=verification,  # type: ignore[arg-type]
+                metadata={"repo_key": metadata.repo_key, "timestamp": utc_now_iso()},
+            )
+            persisted, sync_status, sync_err = await unified_bridge.persist_entries([syn_entry], worker_id=self.name)
+            unified_bridge.record_execution(
+                agent=self.name,
+                repo_key=metadata.repo_key,
+                operation="chat_synthesis",
+                status="completed",
+                findings_count=1,
+                persisted=persisted,
+                sync_status=sync_status,
+                provider=provider_used,
+                started_perf=started_perf,
+                started_at=started_at,
+                error=sync_err,
+            )
         return reply, sources, code_example, provider_used, verification, trace, ai_res.fallback_reason
