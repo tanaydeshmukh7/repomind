@@ -296,7 +296,11 @@ export function BlackboardStatusPanel() {
 
               {bbStatus.recent_errors.length > 0 && (
                 <div className="rounded-md border border-[#f85149]/40 bg-[#f85149]/10 p-3 text-[11px] text-[#ffa198]">
-                  <div className="font-semibold">Recent Errors / Notices</div>
+                  <div className="font-semibold">
+                    {bbStatus.blackboard_mcp.connected && bbStatus.sync.pending_ops > 0
+                      ? 'Last Sync Error (MCP is connected — click Sync Queue to replay pending ops)'
+                      : 'Recent Errors / Notices'}
+                  </div>
                   <ul className="mt-1 list-disc space-y-0.5 pl-4">
                     {bbStatus.recent_errors.map((e, i) => (
                       <li key={i}>{e}</li>
