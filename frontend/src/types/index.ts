@@ -364,6 +364,56 @@ export interface SyncLogItem {
   detail: string;
 }
 
+export interface IrysSwarmsRuntimeStatus {
+  integration: string;
+  official_repo: string;
+  note: string;
+  enabled: boolean;
+  status: 'connected' | 'disconnected' | 'disabled';
+  status_label: string;
+  available: boolean;
+  initialized: boolean;
+  python_version: string | null;
+  verified_modules: string[];
+  models: {
+    worker: string;
+    synthesis: string;
+    reviewer: string;
+  };
+  gemini: {
+    configured: boolean;
+    status: 'missing' | 'valid' | 'invalid' | 'unverified';
+    status_label: string;
+    checked_at: string | null;
+    error: string | null;
+  };
+  timeout_seconds: number;
+  last_success_at: string | null;
+  last_task_id: string | null;
+  error: string | null;
+}
+
+export interface IrysSwarmsTestResponse {
+  ok: boolean;
+  connected: boolean;
+  status: string;
+  runtime_probe: {
+    installed: boolean;
+    cli_ready: boolean;
+    python_version: string | null;
+    verified_modules: string[];
+    error: string | null;
+  };
+  ingestion_test: {
+    ok: boolean;
+    documents_discovered: number;
+    error: string | null;
+  };
+  gemini: IrysSwarmsRuntimeStatus['gemini'];
+  real_inference_executed: boolean;
+  note: string;
+}
+
 export interface BlackboardStatusResponse {
   mode: 'local' | 'deployed';
   active_blackboard_id: string | null;
@@ -383,8 +433,24 @@ export interface BlackboardStatusResponse {
   };
   supabase: {
     configured: boolean;
-    status: string;
+    status:
+      | 'not_configured'
+      | 'configured_unverified'
+      | 'connected_read_verified'
+      | 'connected_read_write_verified'
+      | 'auth_failed'
+      | 'permission_denied'
+      | 'schema_missing'
+      | 'connection_error';
+    status_label?: string;
+    key_kind?: string;
+    read_verified?: boolean;
+    write_verified?: boolean;
+    cleanup_verified?: boolean;
     tables: string[];
+    table_checks?: Record<string, { ok: boolean; status_code: number | null; error: string | null }>;
+    checked_at?: string | null;
+    error?: string | null;
     note: string;
   };
   hosted_irys_ai: {
@@ -395,6 +461,7 @@ export interface BlackboardStatusResponse {
     protocol_verified: boolean;
     portal_url: string;
   };
+  irys_stateful_swarms?: IrysSwarmsRuntimeStatus;
   sync: {
     state: string;
     last_sync_at: string | null;

@@ -16,6 +16,7 @@ import type {
   BlackboardInitResponse,
   BlackboardStatusResponse,
   BlackboardSyncResponse,
+  IrysSwarmsTestResponse,
 } from '../types';
 import { Badge, Button, Card, CardHeader, ErrorBanner } from './ui';
 
@@ -29,6 +30,7 @@ function formatTs(ts: string | null): string {
 function statusTone(status: string): 'default' | 'accent' | 'success' | 'warning' | 'danger' {
   switch (status) {
     case 'connected':
+    case 'connected_read_write_verified':
     case 'synced':
     case 'completed':
       return 'success';
@@ -36,16 +38,21 @@ function statusTone(status: string): 'default' | 'accent' | 'success' | 'warning
     case 'local_only':
     case 'configured':
     case 'configured_unverified':
+    case 'connected_read_verified':
       return 'accent';
     case 'pending_remote_transport':
     case 'pending':
     case 'degraded':
     case 'partial':
     case 'awaiting_access':
+    case 'schema_missing':
       return 'warning';
     case 'failed':
     case 'error':
     case 'connection_failed':
+    case 'auth_failed':
+    case 'permission_denied':
+    case 'connection_error':
       return 'danger';
     default:
       return 'default';
@@ -59,9 +66,13 @@ export function BlackboardStatusPanel() {
   const [refreshing, setRefreshing] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [initializing, setInitializing] = useState(false);
+  const [testingIrys, setTestingIrys] = useState(false);
+  const [testingSupabase, setTestingSupabase] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [syncResult, setSyncResult] = useState<BlackboardSyncResponse | null>(null);
   const [initResult, setInitResult] = useState<BlackboardInitResponse | null>(null);
+  const [irysTestResult, setIrysTestResult] = useState<IrysSwarmsTestResponse | null>(null);
+  const [supabaseTestResult, setSupabaseTestResult] = useState<BlackboardStatusResponse['supabase'] | null>(null);
   const [activeTab, setActiveTab] = useState<'executions' | 'sync_logs'>('executions');
 
   const loadAll = useCallback(async (isInitial = false) => {
@@ -139,6 +150,36 @@ export function BlackboardStatusPanel() {
     }
   };
 
+  const handleTestIrysRuntime = async () => {
+    setTestingIrys(true);
+    setError(null);
+    setIrysTestResult(null);
+    try {
+      const res = await api.testIrysSwarmsRuntime();
+      setIrysTestResult(res);
+      await handleProbeMcp();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Irys Stateful Swarms runtime test failed.');
+    } finally {
+      setTestingIrys(false);
+    }
+  };
+
+  const handleTestSupabase = async () => {
+    setTestingSupabase(true);
+    setError(null);
+    setSupabaseTestResult(null);
+    try {
+      const res = await api.testSupabaseConnection();
+      setSupabaseTestResult(res);
+      await handleProbeMcp();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Supabase connection test failed.');
+    } finally {
+      setTestingSupabase(false);
+    }
+  };
+
   useEffect(() => {
     loadAll(true);
   }, [loadAll]);
@@ -156,7 +197,7 @@ export function BlackboardStatusPanel() {
               Unified Blackboard Status
             </span>
           }
-          subtitle="Three separate integrations: Blackboard MCP · Supabase Persistence · Hosted Irys AI Inference"
+          subtitle="Four separate integrations: Irys Stateful Swarms · Blackboard MCP · Supabase · Hosted Irys AI"
           action={
             <div className="flex flex-wrap items-center gap-2">
               <Button variant="secondary" size="sm" onClick={handleProbeMcp} disabled={refreshing || loading || initializing}>
@@ -242,11 +283,63 @@ export function BlackboardStatusPanel() {
                 </div>
               </div>
 
-              {/* Three explicitly separated integration cards */}
-              <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+              {/* Four explicitly separated integration cards */}
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
                 <div className="rounded-md border border-[#30363d] bg-[#0d1117] p-3">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="font-semibold text-[#e6edf3]">1. Blackboard MCP</span>
+                    <span className="font-semibold text-[#e6edf3]">1. Irys Stateful Swarms (Gemini)</span>
+                    <Badge tone={statusTone(bbStatus.irys_stateful_swarms?.status || 'disconnected')}>
+                      {bbStatus.irys_stateful_swarms?.status_label || 'Disconnected'}
+                    </Badge>
+                  </div>
+                  <p className="mt-1.5 text-[11px] text-[#8b949e]">
+                    Gemini API:{' '}
+                    <Badge
+                      tone={
+                        bbStatus.irys_stateful_swarms?.gemini.status === 'valid'
+                          ? 'success'
+                          : bbStatus.irys_stateful_swarms?.gemini.status === 'invalid'
+                            ? 'danger'
+                            : 'warning'
+                      }
+                    >
+                      {bbStatus.irys_stateful_swarms?.gemini.status_label || 'Missing'}
+                    </Badge>
+                    {bbStatus.irys_stateful_swarms?.python_version
+                      ? ` · Python ${bbStatus.irys_stateful_swarms.python_version}`
+                      : ''}
+                  </p>
+                  <p className="mt-1 text-[11px] text-[#8b949e]">
+                    Open-source <code className="font-mono text-[#c9d1d9]">dl1683/irys-stateful-swarms</code>
+                    {bbStatus.irys_stateful_swarms?.last_success_at
+                      ? ` · Last run: ${formatTs(bbStatus.irys_stateful_swarms.last_success_at)}`
+                      : ' · Last run: Never'}
+                  </p>
+                  {bbStatus.irys_stateful_swarms?.error && (
+                    <p className="mt-1 text-[11px] text-[#e3b341]">{bbStatus.irys_stateful_swarms.error}</p>
+                  )}
+                  <div className="mt-2">
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={handleTestIrysRuntime}
+                      disabled={testingIrys || loading}
+                    >
+                      {testingIrys ? <Loader2 className="h-3 w-3 animate-spin" /> : <RefreshCw className="h-3 w-3" />}
+                      Test Runtime &amp; Key
+                    </Button>
+                  </div>
+                  {irysTestResult && (
+                    <p className="mt-1.5 text-[11px] text-[#c9d1d9]">
+                      <strong>{irysTestResult.status.replace(/_/g, ' ')}</strong> · docs discovered:{' '}
+                      {irysTestResult.ingestion_test.documents_discovered} · {irysTestResult.note}
+                    </p>
+                  )}
+                </div>
+
+                <div className="rounded-md border border-[#30363d] bg-[#0d1117] p-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-[#e6edf3]">2. Blackboard MCP</span>
                     <Badge tone={statusTone(bbStatus.blackboard_mcp.status)}>
                       {bbStatus.blackboard_mcp.status.replace(/_/g, ' ')}
                     </Badge>
@@ -264,24 +357,52 @@ export function BlackboardStatusPanel() {
                   <div className="flex items-center justify-between gap-2">
                     <span className="inline-flex items-center gap-1 font-semibold text-[#e6edf3]">
                       <Database className="h-3.5 w-3.5 text-[#58a6ff]" />
-                      2. Supabase
+                      3. Supabase
                     </span>
                     <Badge tone={statusTone(bbStatus.supabase.status)}>
-                      {bbStatus.supabase.status.replace(/_/g, ' ')}
+                      {bbStatus.supabase.status_label || bbStatus.supabase.status.replace(/_/g, ' ')}
                     </Badge>
                   </div>
                   <p className="mt-1.5 text-[11px] text-[#8b949e]">{bbStatus.supabase.note}</p>
+                  <p className="mt-1 text-[11px] text-[#6e7681]">
+                    Verified: {bbStatus.supabase.checked_at ? formatTs(bbStatus.supabase.checked_at) : 'Never'}
+                    {bbStatus.supabase.key_kind && bbStatus.supabase.key_kind !== 'missing'
+                      ? ` · Key: ${bbStatus.supabase.key_kind}`
+                      : ''}
+                  </p>
+                  {bbStatus.supabase.error && (
+                    <p className="mt-1 text-[11px] text-[#ffa198]">{bbStatus.supabase.error}</p>
+                  )}
+                  <div className="mt-2">
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={handleTestSupabase}
+                      disabled={testingSupabase || loading}
+                    >
+                      {testingSupabase ? <Loader2 className="h-3 w-3 animate-spin" /> : <Database className="h-3 w-3" />}
+                      Test Supabase Connection
+                    </Button>
+                  </div>
+                  {supabaseTestResult && (
+                    <p className="mt-1.5 text-[11px] text-[#c9d1d9]">
+                      <strong>{supabaseTestResult.status_label || supabaseTestResult.status}</strong>
+                      {supabaseTestResult.read_verified ? ' · read ✓' : ''}
+                      {supabaseTestResult.write_verified ? ' · write/read-back ✓' : ''}
+                      {supabaseTestResult.cleanup_verified ? ' · cleanup ✓' : ''}
+                    </p>
+                  )}
                 </div>
 
                 <div className="rounded-md border border-[#30363d] bg-[#0d1117] p-3">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="font-semibold text-[#e6edf3]">3. Hosted Irys AI</span>
+                    <span className="font-semibold text-[#e6edf3]">4. Hosted Irys AI</span>
                     <Badge tone={statusTone(bbStatus.hosted_irys_ai.connection_state)}>
                       {bbStatus.hosted_irys_ai.connection_state_label}
                     </Badge>
                   </div>
                   <p className="mt-1.5 text-[11px] text-[#8b949e]">
-                    Separate inference API · Protocol verified:{' '}
+                    Separate commercial inference API · Protocol verified:{' '}
                     <code className="font-mono text-[#c9d1d9]">
                       {bbStatus.hosted_irys_ai.protocol_verified ? 'yes' : 'no'}
                     </code>

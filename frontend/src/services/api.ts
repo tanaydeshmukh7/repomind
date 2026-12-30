@@ -12,6 +12,8 @@ import type {
   ExplanationLevel,
   FileContentResponse,
   IntegrationStatus,
+  IrysSwarmsRuntimeStatus,
+  IrysSwarmsTestResponse,
 } from '../types';
 
 const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
@@ -147,5 +149,26 @@ export const api = {
         ...(blackboardId ? { blackboard_id: blackboardId } : {}),
         retarget_to_active: retargetToActive,
       }),
+    }),
+
+  getIrysSwarmsStatus: (probe = true, verifyGemini = false) => {
+    const params = new URLSearchParams({
+      probe: String(probe),
+      verify_gemini: String(verifyGemini),
+    });
+    return request<IrysSwarmsRuntimeStatus>(`/api/irys-swarms/status?${params.toString()}`);
+  },
+
+  testIrysSwarmsRuntime: () =>
+    request<IrysSwarmsTestResponse>('/api/irys-swarms/test', {
+      method: 'POST',
+    }),
+
+  getSupabaseStatus: () =>
+    request<BlackboardStatusResponse['supabase']>('/api/supabase/status'),
+
+  testSupabaseConnection: () =>
+    request<BlackboardStatusResponse['supabase']>('/api/supabase/test', {
+      method: 'POST',
     }),
 };
