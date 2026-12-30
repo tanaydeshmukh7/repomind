@@ -30,6 +30,7 @@ from app.irys_adapter import (
     compute_response_quality_score,
     compute_source_accuracy,
 )
+from app.irys_swarms_runtime import get_irys_swarms_runtime
 from app.security import SecurityMiddleware
 from app.schemas.models import (
     AnalyzeRepoRequest,
@@ -88,6 +89,12 @@ class BlackboardInitializeRequest(BaseModel):
     confirm: bool = False
     task: str = "RepoMind — Local Repository Intelligence Blackboard"
     blackboard_id: Optional[str] = None
+
+
+class IrysSwarmRunRequest(BaseModel):
+    repo_url: str
+    question: str = "Analyze repository architecture, core flows, risks, and contribution opportunities."
+    focus_files: List[str] = []
 
 github = GitHubClient()
 research_agent = RepositoryResearchAgent()
@@ -209,6 +216,19 @@ async def analyze_repository(payload: AnalyzeRepoRequest) -> AnalyzeRepoResponse
         warnings.append("Local blackboard cache could not be written; returning live analysis results.")
 
     try:
+        sb = get_blackboard_service().supabase_store
+        if sb.configured:
+            repo_res = await sb.upsert_repository(
+                repo_key=repo_key,
+                owner=metadata.owner,
+                name=metadata.name,
+                url=metadata.url,
+                default_branch=metadata.default_branch,
+                metadata=metadata.model_dump(),
+                readme=readme,
+            )
+            if not repo_res.ok:
+                warnings.append(f"Supabase repository save failed ({repo_res.error}); local analysis completed.")
         await bb.sync_to_supabase()
     except Exception as exc:
         logger.warning("Supabase sync failed for %s: %s", repo_key, type(exc).__name__)
@@ -418,6 +438,23 @@ async def repository_chat(payload: ChatRequest) -> ChatResponse:
     )
     try:
         bb.save()
+        sb = get_blackboard_service().supabase_store
+        if sb.configured:
+            await sb.insert_chat_message(
+                repo_key=repo_key,
+                session_id=payload.session_id,
+                role="user",
+                content=payload.message,
+                provider="user",
+            )
+            await sb.insert_chat_message(
+                repo_key=repo_key,
+                session_id=payload.session_id,
+                role="assistant",
+                content=reply,
+                sources=[s.model_dump() for s in sources],
+                provider=provider_used,
+            )
         await bb.sync_to_supabase()
     except OSError as exc:
         logger.warning("Blackboard save failed for chat %s: %s", repo_key, exc)
@@ -488,9 +525,140 @@ async def sync_blackboard(payload: Optional[BlackboardSyncRequest] = None) -> Di
     )
 
 
+@app.get("/api/supabase/status")
+async def get_supabase_status() -> Dict[str, Any]:
+    """Return honest backend-only Supabase verification status (never exposes credentials)."""
+    return get_blackboard_service().supabase_store.get_status_dict()
+
+
+@app.post("/api/supabase/test")
+async def test_supabase_connection() -> Dict[str, Any]:
+    """Perform live read + isolated write/read-back/delete verification against Supabase."""
+    return await get_blackboard_service().supabase_store.verify_connection()
+
+
 @app.get("/api/irys/status")
 async def get_irys_status() -> Dict[str, Any]:
     return DedicatedIrysAdapter().safe_status_dict()
+
+
+@app.get("/api/irys-swarms/status")
+async def get_irys_swarms_status(
+    probe: bool = Query(True, description="Probe Python 3.12/3.13 irys-stateful-swarms runtime imports"),
+    verify_gemini: bool = Query(False, description="Perform single-shot Gemini API key validation"),
+) -> Dict[str, Any]:
+    """Return status for the self-hosted Irys Stateful Swarms runtime (separate from Hosted Irys AI)."""
+    return await get_irys_swarms_runtime().get_status(probe=probe, verify_gemini=verify_gemini)
+
+
+@app.post("/api/irys-swarms/test")
+async def test_irys_swarms_runtime() -> Dict[str, Any]:
+    """Safe self-test: verifies official runtime imports, task folder ingestion, and Gemini key status."""
+    return await get_irys_swarms_runtime().safe_runtime_test()
+
+
+@app.post("/api/irys-swarms/run")
+async def run_irys_swarms_task(payload: IrysSwarmRunRequest) -> Dict[str, Any]:
+    """Invoke the actual `dl1683/irys-stateful-swarms` CLI runtime grounded in fetched repo files & blackboard."""
+    owner, repo = parse_github_url(payload.repo_url)
+    repo_key = canonical_repo_key(owner, repo)
+
+    metadata = await github.fetch_metadata(owner, repo)
+    readme = await github.fetch_readme(owner, repo)
+    tree, _ = await github.fetch_tree(owner, repo, metadata.default_branch)
+
+    target_files = select_relevant_files(payload.question, tree, payload.focus_files[:5], limit=5)
+    fetched: List[FileContentResponse] = []
+    for fp in target_files:
+        try:
+            fetched.append(await github.fetch_file(owner, repo, fp))
+        except GitHubError:
+            continue
+
+    bridge = await get_blackboard_service().build_bridge(repo_key)
+    prior_state = await bridge.read_context()
+    prior_findings = (
+        [
+            {
+                "id": e.id,
+                "type": e.type,
+                "label": e.label,
+                "content": e.content,
+                "confidence": e.confidence,
+                "verification_status": e.verification_status,
+                "source_file": e.source.source_file if e.source else None,
+            }
+            for e in prior_state.entries[:40]
+        ]
+        if prior_state
+        else []
+    )
+
+    from app.blackboard.models import utc_now_iso
+    started_perf = time.perf_counter()
+    started_at = utc_now_iso()
+    runtime = get_irys_swarms_runtime()
+    result = await runtime.run_task(
+        task_id=f"repomind_{repo_key.replace('/', '_')}",
+        title=f"RepoMind Analysis: {metadata.full_name}",
+        instruction=payload.question,
+        repo_metadata=metadata.model_dump(),
+        readme=readme,
+        source_files=[{"path": f.path, "language": f.language, "content": f.content} for f in fetched],
+        prior_findings=prior_findings,
+    )
+    if result.ok and result.report_markdown:
+        from app.blackboard.models import EntryInput, EvidenceReference
+        persisted, sync_status, sync_err = await bridge.persist_entries(
+            [
+                EntryInput(
+                    type="analysis",
+                    label=f"Irys Swarm: {metadata.name}"[:60],
+                    content=result.report_markdown[:1800],
+                    source=EvidenceReference(
+                        source_file=fetched[0].path if fetched else None,
+                        evidence=f"irys-stateful-swarms ({result.synthesis_model})",
+                    ),
+                    confidence=0.75,
+                    tags=["irys_stateful_swarms", "gemini", "ai_suggestion", repo_key],
+                    verification_status="ai_suggestion",
+                    external_id=f"{repo_key}:irys_swarm:{result.task_id}",
+                )
+            ],
+            worker_id="IrysStatefulSwarms",
+        )
+        bridge.record_execution(
+            agent="IrysStatefulSwarms",
+            repo_key=repo_key,
+            operation="irys_swarm_run",
+            status="completed",
+            findings_count=1,
+            persisted=persisted,
+            sync_status=sync_status,
+            provider="irys_stateful_swarms_gemini",
+            started_perf=started_perf,
+            started_at=started_at or "",
+            error=sync_err,
+        )
+
+    return {
+        "ok": result.ok,
+        "status": result.status,
+        "repo_key": repo_key,
+        "mode": result.mode,
+        "report_markdown": result.report_markdown,
+        "tokens_used": result.tokens_used,
+        "cost_usd": result.cost_usd,
+        "wall_clock_seconds": result.wall_clock_seconds,
+        "models": {
+            "worker": result.worker_model,
+            "synthesis": result.synthesis_model,
+            "reviewer": result.reviewer_model,
+        },
+        "source_files": [f.path for f in fetched],
+        "prior_findings_count": len(prior_findings),
+        "error": result.error,
+    }
 
 
 @app.post("/api/compare", response_model=CompareResponse)

@@ -14,6 +14,7 @@ from app.blackboard.supabase_store import SupabaseStore
 from app.blackboard.sync_manager import SyncManager
 from app.config import get_settings
 from app.irys_adapter import DedicatedIrysAdapter, scrub_sensitive
+from app.irys_swarms_runtime import get_irys_swarms_runtime
 
 logger = logging.getLogger(__name__)
 
@@ -146,20 +147,14 @@ class BlackboardService:
             elif probe_mcp:
                 mcp_health = await self.mcp.health()
 
-        # Hosted Irys AI inference (explicitly separate from Blackboard MCP)
+        # Hosted Irys AI inference (explicitly separate from self-hosted Irys Stateful Swarms & Blackboard MCP)
         irys_ai = DedicatedIrysAdapter().safe_status_dict()
 
-        # Supabase persistence status (explicitly separate; never claims live connectivity without verification)
-        supabase_status = {
-            "configured": settings.supabase_configured,
-            "status": "configured_unverified" if settings.supabase_configured else "not_configured",
-            "tables": ["swarm_blackboards", "repositories", "chat_messages"],
-            "note": (
-                "Supabase credentials are configured in backend/.env; live connectivity is verified on read/write."
-                if settings.supabase_configured
-                else "Not configured. Local JSON blackboard fallback is active."
-            ),
-        }
+        # Self-hosted Irys Stateful Swarms open-source Python runtime (separate from Hosted Irys AI)
+        irys_runtime_status = await get_irys_swarms_runtime().get_status(probe=probe_mcp, verify_gemini=False)
+
+        # Supabase persistence status (explicitly separate; never claims connected without real verification)
+        supabase_status = self.supabase_store.get_status_dict()
 
         sync_st = self.sync_manager.get_status()
         active_bb_id = (
@@ -253,6 +248,7 @@ class BlackboardService:
                 "protocol_verified": irys_ai["protocol_verified"],
                 "portal_url": irys_ai["portal_url"],
             },
+            "irys_stateful_swarms": irys_runtime_status,
             "sync": {
                 "state": sync_st.state,
                 "last_sync_at": sync_st.last_sync_at,
