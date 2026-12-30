@@ -109,6 +109,8 @@ export interface AnalyzeRepoResponse {
   blackboard_summary: BlackboardSummary;
   provider: string;
   cached: boolean;
+  fallback_reason?: string | null;
+  warnings?: string[];
 }
 
 export interface FileContentResponse {

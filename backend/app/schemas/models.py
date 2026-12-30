@@ -247,6 +247,7 @@ class AnalyzeRepoResponse(BaseModel):
     provider: str
     cached: bool = False
     fallback_reason: Optional[str] = None
+    warnings: List[str] = Field(default_factory=list)
 
 
 class BlackboardRecord(BaseModel):

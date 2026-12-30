@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -156,10 +158,27 @@ class LocalBlackboardAdapter(BlackboardAdapter):
         bb_id = self._validate_id(raw["id"])
         d = self._bb_dir(bb_id, create=True)
         raw["updated_at"] = utc_now_iso()
-        tmp = d / "state.tmp"
         target = d / "state.json"
-        tmp.write_text(json.dumps(raw, indent=2), encoding="utf-8")
-        tmp.replace(target)
+        tmp = d / f".state.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+        last_exc: Optional[OSError] = None
+        for attempt in range(3):
+            try:
+                tmp.write_text(json.dumps(raw, indent=2), encoding="utf-8")
+                tmp.replace(target)
+                return
+            except PermissionError as exc:
+                last_exc = exc
+                time.sleep(0.05 * (attempt + 1))
+            except OSError as exc:
+                last_exc = exc
+                break
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+        if last_exc:
+            raise BlackboardError(f"Failed to persist local blackboard '{bb_id}': {last_exc}", code="storage_error") from last_exc
 
     def _load_raw(self, blackboard_id: str) -> Optional[Dict[str, Any]]:
         path = self._state_path(blackboard_id)

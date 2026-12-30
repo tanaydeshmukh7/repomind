@@ -73,7 +73,7 @@ export function BlackboardStatusPanel() {
     setError(null);
     try {
       const [statusData, activityData] = await Promise.all([
-        api.getBlackboardStatus(false),
+        api.getBlackboardStatus(true),
         api.getBlackboardActivity(40),
       ]);
       setBbStatus(statusData);

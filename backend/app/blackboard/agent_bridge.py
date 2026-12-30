@@ -94,8 +94,8 @@ class AgentBlackboardBridge:
             return None
         try:
             return await reader.get_state(self.blackboard_id, max_entries=100)
-        except BlackboardError as exc:
-            logger.warning("Blackboard context read unavailable (%s): %s", self.blackboard_id, scrub_sensitive(exc.message))
+        except (BlackboardError, OSError) as exc:
+            logger.warning("Blackboard context read unavailable (%s): %s", self.blackboard_id, scrub_sensitive(str(exc)))
             return None
 
     async def read_synthesis(self) -> Optional[SynthesisPacket]:

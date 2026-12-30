@@ -33,7 +33,10 @@ def _reset_env(monkeypatch, tmp_path: Path, **overrides):
         "BLACKBOARD_DIR",
     )
     for k in keys:
-        monkeypatch.delenv(k, raising=False)
+        if k == "API_RATE_LIMIT_PER_MIN":
+            monkeypatch.delenv(k, raising=False)
+        else:
+            monkeypatch.setenv(k, "")
     monkeypatch.setenv("UNIFIED_BLACKBOARD_DIR", str(tmp_path / "unified"))
     monkeypatch.setenv("BLACKBOARD_DIR", str(tmp_path / "legacy"))
     monkeypatch.setenv("BLACKBOARD_MCP_ENABLED", "false")

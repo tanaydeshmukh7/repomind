@@ -19,8 +19,50 @@ from app.schemas.models import (
 
 
 _CODE_EXTENSIONS = {
-    ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
-    ".go", ".rs", ".java", ".kt", ".rb", ".php", ".cs", ".cpp", ".cc", ".c", ".h",
+    ".py", ".pyi", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs",
+    ".go", ".rs", ".java", ".kt", ".kts", ".scala", ".swift", ".dart",
+    ".rb", ".php", ".cs", ".cpp", ".cc", ".cxx", ".c", ".h", ".hpp", ".hxx", ".hh",
+    ".m", ".mm", ".ex", ".exs", ".lua", ".sh", ".bash", ".ps1", ".sql",
+    ".vue", ".svelte", ".r", ".zig", ".hs", ".clj",
+}
+
+_EXT_TO_LANGUAGE_NAME = {
+    ".py": "Python",
+    ".pyi": "Python",
+    ".ts": "TypeScript",
+    ".tsx": "TypeScript",
+    ".js": "JavaScript",
+    ".jsx": "JavaScript",
+    ".mjs": "JavaScript",
+    ".cjs": "JavaScript",
+    ".java": "Java",
+    ".kt": "Kotlin",
+    ".kts": "Kotlin",
+    ".scala": "Scala",
+    ".go": "Go",
+    ".rs": "Rust",
+    ".c": "C",
+    ".h": "C/C++ Header",
+    ".cpp": "C++",
+    ".cc": "C++",
+    ".cxx": "C++",
+    ".hpp": "C++",
+    ".hxx": "C++",
+    ".cs": "C#",
+    ".rb": "Ruby",
+    ".php": "PHP",
+    ".swift": "Swift",
+    ".dart": "Dart",
+    ".vue": "Vue",
+    ".svelte": "Svelte",
+    ".ex": "Elixir",
+    ".exs": "Elixir",
+    ".html": "HTML",
+    ".css": "CSS",
+    ".scss": "SCSS",
+    ".sql": "SQL",
+    ".sh": "Shell",
+    ".ps1": "PowerShell",
 }
 
 _ENTRY_CANDIDATES = {
@@ -28,25 +70,51 @@ _ENTRY_CANDIDATES = {
     "index.ts", "index.tsx", "index.js", "index.jsx", "main.ts", "main.tsx",
     "app.ts", "app.tsx", "server.ts", "server.js", "cli.py", "cmd/main.go",
     "main.go", "src/main.rs", "src/lib.rs", "program.cs", "application.java",
+    "main.java", "main.c", "main.cpp", "src/main.c", "src/main.cpp",
 }
 
 _FRAMEWORK_HINTS = {
     "package.json": "Node.js / JS Ecosystem",
+    "pnpm-workspace.yaml": "pnpm Monorepo",
+    "lerna.json": "Lerna Monorepo",
+    "turbo.json": "Turborepo",
+    "nx.json": "Nx Monorepo",
     "next.config.js": "Next.js",
     "next.config.ts": "Next.js",
     "next.config.mjs": "Next.js",
+    "nuxt.config.ts": "Nuxt",
+    "nuxt.config.js": "Nuxt",
     "vite.config.ts": "Vite",
     "vite.config.js": "Vite",
+    "vue.config.js": "Vue CLI",
+    "svelte.config.js": "Svelte",
+    "angular.json": "Angular",
+    "astro.config.mjs": "Astro",
     "tsconfig.json": "TypeScript",
     "tailwind.config.js": "Tailwind CSS",
     "tailwind.config.ts": "Tailwind CSS",
     "pyproject.toml": "Python (pyproject)",
     "requirements.txt": "Python",
     "pipfile": "Pipenv",
+    "poetry.lock": "Poetry",
+    "uv.lock": "uv",
     "cargo.toml": "Rust / Cargo",
     "go.mod": "Go Modules",
     "pom.xml": "Java / Maven",
-    "build.gradle": "Gradle",
+    "build.gradle": "Java / Gradle",
+    "build.gradle.kts": "Kotlin / Gradle",
+    "settings.gradle": "Gradle",
+    "settings.gradle.kts": "Gradle",
+    "cmakelists.txt": "C/C++ / CMake",
+    "makefile": "Make",
+    "meson.build": "Meson",
+    "vcpkg.json": "vcpkg (C/C++)",
+    "conanfile.txt": "Conan (C/C++)",
+    "gemfile": "Ruby / Bundler",
+    "composer.json": "PHP / Composer",
+    "mix.exs": "Elixir / Mix",
+    "pubspec.yaml": "Dart / Flutter",
+    "package.swift": "Swift Package Manager",
     "dockerfile": "Docker",
     "docker-compose.yml": "Docker Compose",
     "docker-compose.yaml": "Docker Compose",
@@ -73,11 +141,25 @@ def compute_repo_stats(tree: List[TreeNode], metadata: RepoMetadata) -> Dict[str
     ]
     total_bytes = sum(int(n.size or 0) for n in files)
 
-    lang_total = sum(metadata.languages.values()) or 1
-    language_breakdown = [
-        {"language": lang, "bytes": count, "percent": round((count / lang_total) * 100, 1)}
-        for lang, count in sorted(metadata.languages.items(), key=lambda x: x[1], reverse=True)[:8]
-    ]
+    lang_total = sum(metadata.languages.values())
+    if lang_total > 0:
+        language_breakdown = [
+            {"language": lang, "bytes": count, "percent": round((count / lang_total) * 100, 1)}
+            for lang, count in sorted(metadata.languages.items(), key=lambda x: x[1], reverse=True)[:8]
+        ]
+    else:
+        # Fallback: infer language breakdown from actual file extensions/sizes in tree
+        inferred_bytes: Counter = Counter()
+        for f in files:
+            ext = (f.extension or "").lower()
+            lang_name = _EXT_TO_LANGUAGE_NAME.get(ext)
+            if lang_name:
+                inferred_bytes[lang_name] += max(1, int(f.size or 1))
+        inferred_total = sum(inferred_bytes.values()) or 1
+        language_breakdown = [
+            {"language": lang, "bytes": count, "percent": round((count / inferred_total) * 100, 1)}
+            for lang, count in inferred_bytes.most_common(8)
+        ]
 
     return {
         "total_files": len(files),
@@ -125,11 +207,22 @@ def _classify_top_dir(name: str, files: List[str]) -> Tuple[str, str]:
 
 def build_architecture_summary(tree: List[TreeNode], metadata: RepoMetadata) -> ArchitectureSummary:
     files = [n.path for n in tree if n.type == "blob"]
+    if not files:
+        return ArchitectureSummary(
+            pattern="Empty Repository",
+            summary=f"{metadata.full_name} appears to be empty (no files were returned on branch '{metadata.default_branch}').",
+            entry_points=[],
+            key_directories=[],
+            frameworks=[],
+            nodes=[],
+            edges=[],
+        )
+
     lower_files = {p.lower(): p for p in files}
 
     entry_points = [
         p for p in files
-        if p.lower() in _ENTRY_CANDIDATES or p.lower().rsplit("/", 1)[-1] in {"main.py", "app.py", "index.ts", "index.tsx", "main.go", "main.rs"}
+        if p.lower() in _ENTRY_CANDIDATES or p.lower().rsplit("/", 1)[-1] in {"main.py", "app.py", "index.ts", "index.tsx", "main.go", "main.rs", "main.java", "main.c", "main.cpp"}
     ][:8]
 
     frameworks: List[str] = []
@@ -137,6 +230,8 @@ def build_architecture_summary(tree: List[TreeNode], metadata: RepoMetadata) -> 
         if hint in lower_files or any(p.startswith(hint + "/") or p.endswith("/" + hint) for p in lower_files):
             if label not in frameworks:
                 frameworks.append(label)
+    if any(p.endswith(".csproj") or p.endswith(".sln") for p in lower_files) and ".NET / C#" not in frameworks:
+        frameworks.append(".NET / C#")
 
     top_groups: Dict[str, List[str]] = {}
     root_files: List[str] = []
@@ -198,11 +293,16 @@ def build_architecture_summary(tree: List[TreeNode], metadata: RepoMetadata) -> 
         for i in range(min(len(nodes) - 1, 4)):
             edges.append(ArchitectureEdge(source=nodes[0].id, target=nodes[i + 1].id, label="contains"))
 
-    # Infer high-level pattern
+    # Infer high-level pattern honestly
     has_fe = "frontend" in by_layer
     has_be = "backend" in by_layer
     has_agents = "agents" in by_layer
-    if has_fe and has_be and has_agents:
+    is_monorepo = any(d.lower() in {"packages", "apps", "services", "modules", "workspaces"} for d in top_groups) or any(
+        fw.endswith("Monorepo") for fw in frameworks
+    )
+    if is_monorepo:
+        pattern = "Monorepo / Multi-Package Architecture"
+    elif has_fe and has_be and has_agents:
         pattern = "Full-Stack Multi-Agent Architecture"
     elif has_fe and has_be:
         pattern = "Client–Server Full-Stack Architecture"
@@ -212,6 +312,8 @@ def build_architecture_summary(tree: List[TreeNode], metadata: RepoMetadata) -> 
         pattern = "Modular Multi-Package Codebase"
     elif any("src" == d.lower() for d in top_groups):
         pattern = "Standard Source-Layout Library / App"
+    elif len(top_groups) == 0:
+        pattern = "Flat Single-Directory Layout"
     else:
         pattern = "Compact Repository Layout"
 

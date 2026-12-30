@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -119,10 +121,28 @@ class SwarmBlackboard:
             self.updated_at = _utc_now()
         payload = self.to_dict()
         self.file_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = self.file_path.with_suffix(".tmp")
-        tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-        tmp_path.replace(self.file_path)
-        self._has_local_file = True
+        # Unique temp filename + brief retry avoids Windows/OneDrive file-lock PermissionErrors
+        tmp_path = self.file_path.with_name(f".{self.file_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+        last_exc: Optional[OSError] = None
+        for attempt in range(3):
+            try:
+                tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+                tmp_path.replace(self.file_path)
+                self._has_local_file = True
+                return
+            except PermissionError as exc:
+                last_exc = exc
+                time.sleep(0.05 * (attempt + 1))
+            except OSError as exc:
+                last_exc = exc
+                break
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        if last_exc:
+            raise last_exc
 
     async def hydrate_from_supabase(
         self,

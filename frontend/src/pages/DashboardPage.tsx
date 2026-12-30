@@ -122,6 +122,21 @@ export function DashboardPage() {
         </div>
       </div>
 
+      {/* Partial analysis warnings (non-fatal) */}
+      {analysis.warnings && analysis.warnings.length > 0 && (
+        <div className="rounded-md border border-[#d29922]/40 bg-[#d29922]/10 px-4 py-3 text-xs text-[#e3b341]">
+          <div className="flex items-center gap-1.5 font-semibold">
+            <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+            Partial analysis notes
+          </div>
+          <ul className="mt-1 list-disc space-y-0.5 pl-5 text-[#e6edf3]/90">
+            {analysis.warnings.map((w, i) => (
+              <li key={i}>{w}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+
       {/* KPI cards */}
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         <Card className="p-4">

@@ -5,6 +5,8 @@ import json
 import logging
 import os
 import shutil
+import subprocess
+import threading
 from collections import deque
 from pathlib import Path
 from typing import Any, Deque, Dict, List, Optional, Protocol
@@ -83,9 +85,11 @@ class StdioMcpTransport:
         self.backoff_seconds = max(0.05, backoff_seconds)
 
         self._proc: Optional[asyncio.subprocess.Process] = None
+        self._sync_proc: Optional[subprocess.Popen[bytes]] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._stderr_lines: Deque[str] = deque(maxlen=50)
         self._stderr_task: Optional[asyncio.Task[None]] = None
+        self._stderr_thread: Optional[threading.Thread] = None
         self._req_id: int = 0
         self._lock = asyncio.Lock()
         self._initialized: bool = False
@@ -128,14 +132,52 @@ class StdioMcpTransport:
             return ""
         return " | ".join(list(self._stderr_lines)[-5:])
 
+    def _drain_stderr_sync(self, proc: subprocess.Popen[bytes]) -> None:
+        if proc.stderr is None:
+            return
+        try:
+            while True:
+                line = proc.stderr.readline()
+                if not line:
+                    break
+                text = line.decode("utf-8", errors="replace").rstrip()
+                if text:
+                    self._stderr_lines.append(scrub_sensitive(text))
+        except (OSError, ValueError):
+            pass
+
+    @staticmethod
+    def _write_sync(proc: subprocess.Popen[bytes], line: bytes) -> None:
+        if proc.stdin is None:
+            raise OSError("MCP stdio stdin pipe is closed.")
+        proc.stdin.write(line)
+        proc.stdin.flush()
+
+    def _is_process_alive(self) -> bool:
+        if self._proc is not None:
+            return self._proc.returncode is None
+        if self._sync_proc is not None:
+            return self._sync_proc.poll() is None
+        return False
+
+    def _process_returncode(self) -> Optional[int]:
+        if self._proc is not None:
+            return self._proc.returncode
+        if self._sync_proc is not None:
+            return self._sync_proc.poll()
+        return None
+
     async def _write_message(self, payload: Dict[str, Any]) -> None:
-        if not self._proc or not self._proc.stdin:
+        if (not self._proc or not self._proc.stdin) and (not self._sync_proc or not self._sync_proc.stdin):
             raise BlackboardError("MCP stdio process is not running.", code="transport_closed", retryable=True)
         line = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
         try:
-            self._proc.stdin.write(line)
-            await self._proc.stdin.drain()
-        except (BrokenPipeError, ConnectionResetError, OSError) as exc:
+            if self._proc is not None and self._proc.stdin is not None:
+                self._proc.stdin.write(line)
+                await self._proc.stdin.drain()
+            elif self._sync_proc is not None:
+                await asyncio.to_thread(self._write_sync, self._sync_proc, line)
+        except (BrokenPipeError, ConnectionResetError, OSError, ValueError) as exc:
             raise BlackboardError(
                 f"Failed writing to MCP stdio process: {exc}",
                 code="transport_closed",
@@ -143,14 +185,22 @@ class StdioMcpTransport:
             ) from exc
 
     async def _read_response(self, expected_id: int) -> Dict[str, Any]:
-        if not self._proc or not self._proc.stdout:
+        if (not self._proc or not self._proc.stdout) and (not self._sync_proc or not self._sync_proc.stdout):
             raise BlackboardError("MCP stdio process is not running.", code="transport_closed", retryable=True)
         while True:
             try:
-                raw_line = await asyncio.wait_for(
-                    self._proc.stdout.readline(),
-                    timeout=self.timeout_seconds,
-                )
+                if self._proc is not None and self._proc.stdout is not None:
+                    raw_line = await asyncio.wait_for(
+                        self._proc.stdout.readline(),
+                        timeout=self.timeout_seconds,
+                    )
+                elif self._sync_proc is not None and self._sync_proc.stdout is not None:
+                    raw_line = await asyncio.wait_for(
+                        asyncio.to_thread(self._sync_proc.stdout.readline),
+                        timeout=self.timeout_seconds,
+                    )
+                else:
+                    raise BlackboardError("MCP stdio process is not running.", code="transport_closed", retryable=True)
             except asyncio.TimeoutError as exc:
                 stderr_note = self._stderr_summary()
                 raise BlackboardError(
@@ -159,10 +209,18 @@ class StdioMcpTransport:
                     code="timeout",
                     retryable=True,
                 ) from exc
+            except (OSError, ValueError) as exc:
+                stderr_note = self._stderr_summary()
+                raise BlackboardError(
+                    f"MCP stdio stdout read failed: {exc}"
+                    + (f" stderr: {stderr_note}" if stderr_note else ""),
+                    code="transport_closed",
+                    retryable=True,
+                ) from exc
 
             if not raw_line:
                 stderr_note = self._stderr_summary()
-                rc = self._proc.returncode
+                rc = self._process_returncode()
                 raise BlackboardError(
                     f"MCP stdio server closed stdout unexpectedly (exit={rc})."
                     + (f" stderr: {stderr_note}" if stderr_note else ""),
@@ -211,13 +269,16 @@ class StdioMcpTransport:
             # Subprocess pipes cannot cross closed/different event loops — recreate cleanly
             self._proc = None
             self._stderr_task = None
+            if self._sync_proc is not None:
+                self._terminate_sync_proc_blocking(self._sync_proc)
+                self._sync_proc = None
+            self._stderr_thread = None
             self._initialized = False
             self._lock = asyncio.Lock()
         async with self._lock:
             if (
                 self._initialized
-                and self._proc is not None
-                and self._proc.returncode is None
+                and self._is_process_alive()
                 and self._loop is current_loop
             ):
                 return
@@ -230,17 +291,43 @@ class StdioMcpTransport:
                     if self.cwd is not None:
                         self.cwd.mkdir(parents=True, exist_ok=True)
                     self._loop = current_loop
-                    self._proc = await asyncio.create_subprocess_exec(
-                        cmd,
-                        *self.args,
-                        stdin=asyncio.subprocess.PIPE,
-                        stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.PIPE,
-                        cwd=str(self.cwd) if self.cwd else None,
-                        env=self._build_env(),
-                    )
                     self._stderr_lines.clear()
-                    self._stderr_task = asyncio.create_task(self._drain_stderr())
+                    env = self._build_env()
+                    cwd_str = str(self.cwd) if self.cwd else None
+                    try:
+                        self._proc = await asyncio.create_subprocess_exec(
+                            cmd,
+                            *self.args,
+                            stdin=asyncio.subprocess.PIPE,
+                            stdout=asyncio.subprocess.PIPE,
+                            stderr=asyncio.subprocess.PIPE,
+                            cwd=cwd_str,
+                            env=env,
+                        )
+                        self._stderr_task = asyncio.create_task(self._drain_stderr())
+                    except NotImplementedError:
+                        # Windows SelectorEventLoop (e.g. `uvicorn --reload`) does not implement
+                        # asyncio.create_subprocess_exec; fall back to threaded subprocess.Popen.
+                        logger.info(
+                            "Event loop %s lacks async subprocess support; using threaded stdio fallback.",
+                            type(current_loop).__name__,
+                        )
+                        self._sync_proc = subprocess.Popen(
+                            [cmd, *self.args],
+                            stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            cwd=cwd_str,
+                            env=env,
+                            bufsize=0,
+                        )
+                        self._stderr_thread = threading.Thread(
+                            target=self._drain_stderr_sync,
+                            args=(self._sync_proc,),
+                            name="mcp-stderr-drain",
+                            daemon=True,
+                        )
+                        self._stderr_thread.start()
 
                     await self._request(
                         "initialize",
@@ -336,6 +423,30 @@ class StdioMcpTransport:
                 parts.append(str(item.get("text", "")))
         return "\n".join(parts).strip()
 
+    @staticmethod
+    def _terminate_sync_proc_blocking(proc: subprocess.Popen[bytes]) -> None:
+        try:
+            if proc.stdin and not proc.stdin.closed:
+                proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=3.0)
+        except (ProcessLookupError, OSError, subprocess.TimeoutExpired):
+            pass
+        for stream in (proc.stdout, proc.stderr):
+            try:
+                if stream and not stream.closed:
+                    stream.close()
+            except OSError:
+                pass
+
     async def _close_unlocked(self) -> None:
         self._initialized = False
         if self._stderr_task is not None:
@@ -360,6 +471,14 @@ class StdioMcpTransport:
                         await proc.wait()
             except (ProcessLookupError, OSError):
                 pass
+        if self._sync_proc is not None:
+            sync_proc = self._sync_proc
+            self._sync_proc = None
+            await asyncio.to_thread(self._terminate_sync_proc_blocking, sync_proc)
+        if self._stderr_thread is not None:
+            thread = self._stderr_thread
+            self._stderr_thread = None
+            await asyncio.to_thread(thread.join, 1.0)
 
     async def close(self) -> None:
         async with self._lock:

@@ -131,27 +131,88 @@ async def integrations_status() -> IntegrationStatus:
     return get_integration_status()
 
 
+@app.get("/api/github/rate-limit")
+async def github_rate_limit() -> Dict[str, Any]:
+    """Return live GitHub core API rate-limit status without exposing any token."""
+    return await github.fetch_rate_limit()
+
+
 @app.post("/api/repos/analyze", response_model=AnalyzeRepoResponse)
 async def analyze_repository(payload: AnalyzeRepoRequest) -> AnalyzeRepoResponse:
     owner, repo = parse_github_url(payload.url)
     repo_key = canonical_repo_key(owner, repo)
+    warnings: List[str] = []
 
     if payload.force_refresh:
         github.clear_repo_cache(repo_key)
 
     metadata = await github.fetch_metadata(owner, repo, force_refresh=payload.force_refresh)
-    readme_task = github.fetch_readme(owner, repo, force_refresh=payload.force_refresh)
-    tree_task = github.fetch_tree(owner, repo, metadata.default_branch, force_refresh=payload.force_refresh)
-    readme, (tree, truncated) = await asyncio.gather(readme_task, tree_task)
+
+    readme_res, tree_res = await asyncio.gather(
+        github.fetch_readme(owner, repo, force_refresh=payload.force_refresh),
+        github.fetch_tree(owner, repo, metadata.default_branch, force_refresh=payload.force_refresh),
+        return_exceptions=True,
+    )
+
+    # Degrade gracefully when README retrieval fails
+    if isinstance(readme_res, Exception):
+        readme = ""
+        if isinstance(readme_res, GitHubError):
+            warnings.append(f"README unavailable ({readme_res.message}); continued with metadata and repository files.")
+        else:
+            logger.warning("Unexpected README error for %s: %s", repo_key, type(readme_res).__name__)
+            warnings.append("README unavailable; continued with metadata and repository files.")
+    else:
+        readme = readme_res
+        if not readme.strip():
+            warnings.append("No README file found in this repository.")
+
+    # Degrade gracefully on empty / inaccessible tree without turning into generic 500
+    if isinstance(tree_res, GitHubError):
+        if tree_res.status_code in (404, 409):
+            tree, truncated = [], False
+            warnings.append("Repository appears empty or its default branch tree could not be retrieved.")
+        else:
+            raise tree_res
+    elif isinstance(tree_res, Exception):
+        logger.exception("Tree fetch error for %s: %s", repo_key, type(tree_res).__name__)
+        raise GitHubError("Could not retrieve the repository file tree from GitHub.", 502)
+    else:
+        tree, truncated = tree_res
+
+    if not tree:
+        warnings.append("No files were returned for this repository (it may be empty).")
+    if truncated:
+        warnings.append("Repository tree exceeds the configured 2,500-item display limit and was truncated.")
+    if not metadata.languages and tree:
+        warnings.append("GitHub language breakdown was unavailable; languages were estimated from file extensions.")
 
     bb = SwarmBlackboard(repo_key)
     bb.next_iteration()
-    bridge = await get_blackboard_service().build_bridge(repo_key)
+    bridge = None
+    try:
+        bridge = await get_blackboard_service().build_bridge(repo_key)
+    except (BlackboardError, OSError) as exc:
+        logger.warning("Unified blackboard bridge unavailable for %s: %s", repo_key, exc)
+        warnings.append("Blackboard persistence is temporarily unavailable; analysis completed without saving shared state.")
+
     stats, architecture, brief, provider_used, fallback_reason = await research_agent.run(
         bb, metadata, tree, readme, unified_bridge=bridge
     )
-    bb.save()
-    await bb.sync_to_supabase()
+    if fallback_reason:
+        warnings.append(fallback_reason)
+
+    try:
+        bb.save()
+    except OSError as exc:
+        logger.warning("Local blackboard save failed for %s: %s", repo_key, exc)
+        warnings.append("Local blackboard cache could not be written; returning live analysis results.")
+
+    try:
+        await bb.sync_to_supabase()
+    except Exception as exc:
+        logger.warning("Supabase sync failed for %s: %s", repo_key, type(exc).__name__)
+        warnings.append("Supabase sync failed; local analysis completed normally.")
 
     return AnalyzeRepoResponse(
         metadata=metadata,
@@ -165,6 +226,7 @@ async def analyze_repository(payload: AnalyzeRepoRequest) -> AnalyzeRepoResponse
         provider=provider_used,
         cached=False,
         fallback_reason=fallback_reason,
+        warnings=warnings,
     )
 
 
@@ -188,12 +250,19 @@ async def explain_code(payload: ExplainRequest) -> ExplainResponse:
     if payload.force_refresh or not bb.get_cached_explanation(file_obj.path, file_obj.sha, payload.level, payload.symbol):
         bb.next_iteration()
 
-    bridge = await get_blackboard_service().build_bridge(repo_key)
+    bridge = None
+    try:
+        bridge = await get_blackboard_service().build_bridge(repo_key)
+    except (BlackboardError, OSError) as exc:
+        logger.warning("Unified blackboard bridge unavailable for explain %s: %s", repo_key, exc)
     result, provider_used, cached, fallback_reason = await analysis_agent.run(
         bb, file_obj, payload.level, payload.symbol, force_refresh=payload.force_refresh, unified_bridge=bridge
     )
-    bb.save()
-    await bb.sync_to_supabase()
+    try:
+        bb.save()
+        await bb.sync_to_supabase()
+    except OSError as exc:
+        logger.warning("Blackboard save failed for explain %s: %s", repo_key, exc)
 
     return ExplainResponse(
         repo_key=repo_key,
@@ -233,7 +302,11 @@ async def scan_bugs(payload: BugScanRequest) -> BugScanResponse:
     last_provider = "local"
     last_fallback: Optional[str] = None
 
-    bridge = await get_blackboard_service().build_bridge(repo_key)
+    bridge = None
+    try:
+        bridge = await get_blackboard_service().build_bridge(repo_key)
+    except (BlackboardError, OSError) as exc:
+        logger.warning("Unified blackboard bridge unavailable for bugs %s: %s", repo_key, exc)
     for fp in file_paths[:8]:
         file_obj = await github.fetch_file(owner, repo, fp)
         findings, was_cached, provider_used, fb = await bug_agent.run(
@@ -248,8 +321,11 @@ async def scan_bugs(payload: BugScanRequest) -> BugScanResponse:
             if fb:
                 last_fallback = fb
 
-    bb.save()
-    await bb.sync_to_supabase()
+    try:
+        bb.save()
+        await bb.sync_to_supabase()
+    except OSError as exc:
+        logger.warning("Blackboard save failed for bugs %s: %s", repo_key, exc)
 
     summary = {"high": 0, "medium": 0, "low": 0, "info": 0, "verified_static": 0, "ai_or_heuristic": 0}
     for f in all_findings:
@@ -287,12 +363,19 @@ async def get_contributions(
 
     bb = SwarmBlackboard(repo_key)
     bb.next_iteration()
-    bridge = await get_blackboard_service().build_bridge(repo_key)
+    bridge = None
+    try:
+        bridge = await get_blackboard_service().build_bridge(repo_key)
+    except (BlackboardError, OSError) as exc:
+        logger.warning("Unified blackboard bridge unavailable for contributions %s: %s", repo_key, exc)
     ideas, roadmap, provider_used, fallback_reason = await contribution_agent.run(
         bb, metadata, tree, issues, unified_bridge=bridge
     )
-    bb.save()
-    await bb.sync_to_supabase()
+    try:
+        bb.save()
+        await bb.sync_to_supabase()
+    except OSError as exc:
+        logger.warning("Blackboard save failed for contributions %s: %s", repo_key, exc)
 
     beginner_issues = [i for i in issues if i.is_beginner_friendly]
     return ContributionsResponse(
@@ -325,12 +408,19 @@ async def repository_chat(payload: ChatRequest) -> ChatResponse:
 
     bb = SwarmBlackboard(repo_key)
     bb.next_iteration()
-    bridge = await get_blackboard_service().build_bridge(repo_key)
+    bridge = None
+    try:
+        bridge = await get_blackboard_service().build_bridge(repo_key)
+    except (BlackboardError, OSError) as exc:
+        logger.warning("Unified blackboard bridge unavailable for chat %s: %s", repo_key, exc)
     reply, sources, code_example, provider_used, verification, trace, fallback_reason = await synthesis_agent.run(
         bb, metadata, payload.message, fetched, payload.history, unified_bridge=bridge
     )
-    bb.save()
-    await bb.sync_to_supabase()
+    try:
+        bb.save()
+        await bb.sync_to_supabase()
+    except OSError as exc:
+        logger.warning("Blackboard save failed for chat %s: %s", repo_key, exc)
 
     return ChatResponse(
         repo_key=repo_key,

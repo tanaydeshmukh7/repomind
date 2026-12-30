@@ -122,10 +122,10 @@ class Settings(BaseSettings):
         return [part.strip('"').strip("'") for part in shlex.split(raw, posix=(os.name != "nt"))]
 
     @property
-    def mcp_project_dir_path(self) -> Path | None:
+    def mcp_project_dir_path(self) -> Path:
         raw = (self.blackboard_mcp_project_dir or "").strip()
         if not raw:
-            return None
+            return BACKEND_ROOT
         p = Path(raw)
         return p if p.is_absolute() else BACKEND_ROOT / p
 
