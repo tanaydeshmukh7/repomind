@@ -46,7 +46,17 @@ class Settings(BaseSettings):
     gemini_api_key: str = ""
     gemini_model: str = "gemini-2.0-flash"
 
-    # Irys AI / Stateful Swarms hosted inference (kept integration-pending until verified)
+    # Irys Stateful Swarms self-hosted open-source Python runtime (dl1683/irys-stateful-swarms)
+    # SEPARATE from Hosted Irys AI inference, Blackboard MCP, and Supabase.
+    irys_swarms_enabled: bool = True
+    irys_swarms_repo_dir: str = ".irys_runtime/repo"
+    irys_swarms_python: str = ".irys_runtime/venv/Scripts/python.exe"
+    irys_swarms_timeout_seconds: float = Field(default=180.0, gt=0.0, le=900.0)
+    swarm_worker_model: str = "gemini-3.1-flash-lite"
+    swarm_synthesis_model: str = "gemini-3.5-flash"
+    swarm_reviewer_model: str = "gemini-3.5-flash"
+
+    # Irys AI / Hosted commercial inference (kept integration-pending until official docs verified)
     irys_api_key: str = ""
     irys_api_base_url: str = ""
     irys_model: str = ""
@@ -136,6 +146,20 @@ class Settings(BaseSettings):
     @property
     def irys_configured(self) -> bool:
         return bool(self.irys_api_key.strip() and self.irys_api_base_url.strip())
+
+    @property
+    def irys_swarms_repo_path(self) -> Path:
+        raw = Path(self.irys_swarms_repo_dir)
+        return raw if raw.is_absolute() else BACKEND_ROOT / raw
+
+    @property
+    def irys_swarms_python_path(self) -> Path:
+        raw = Path(self.irys_swarms_python)
+        return raw if raw.is_absolute() else BACKEND_ROOT / raw
+
+    @property
+    def gemini_configured(self) -> bool:
+        return bool(self.gemini_api_key.strip())
 
     def validate_startup(self) -> None:
         """Fail closed when running in production/deployed mode without API_AUTH_TOKEN."""

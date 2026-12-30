@@ -16,6 +16,7 @@ from app.analyzer import (
 )
 from app.blackboard.agent_bridge import AgentBlackboardBridge
 from app.blackboard.models import EntryInput, EvidenceReference, utc_now_iso
+from app.irys_swarms_runtime import IrysSwarmsRuntime
 from app.schemas.models import (
     ArchitectureSummary,
     BugFinding,
@@ -683,6 +684,7 @@ class ResponseSynthesisAgent:
         *,
         provider: Optional[BaseAIProvider] = None,
         unified_bridge: Optional[AgentBlackboardBridge] = None,
+        irys_runtime: Optional[IrysSwarmsRuntime] = None,
     ) -> tuple[str, List[SourceReference], Optional[str], str, str, List[str], Optional[str]]:
         started_perf = time.perf_counter()
         started_at = utc_now_iso()
@@ -759,16 +761,67 @@ class ResponseSynthesisAgent:
             f"User question: {message}"
         )
 
-        ai_res = await generate_structured(
-            ChatLLMOutput,
-            sys_prompt,
-            user_prompt,
-            provider=provider,
-        )
-        code_example: Optional[str] = None
-        sources: List[SourceReference] = default_sources
+        irys_used = False
+        irys_fallback: Optional[str] = None
+        if irys_runtime is not None and provider is None:
+            prior_findings_payload: List[Dict[str, Any]] = []
+            for e in (confirmed_prior + suggested_prior)[:40]:
+                prior_findings_payload.append(
+                    {
+                        "id": e.id,
+                        "type": e.type,
+                        "label": e.label,
+                        "content": e.content,
+                        "confidence": e.confidence,
+                        "verification_status": e.verification_status,
+                        "source_file": e.source.source_file if e.source else None,
+                    }
+                )
+            irys_res = await irys_runtime.run_task(
+                task_id=f"chat_{metadata.repo_key.replace('/', '_')}",
+                title=f"RepoMind Synthesis: {metadata.full_name}",
+                instruction=(
+                    f"Answer the following question about {metadata.full_name} using ONLY the provided "
+                    f"documents and prior blackboard findings. Clearly distinguish verified static facts "
+                    f"from suggestions and cite exact source file paths.\n\nQuestion: {message}"
+                ),
+                repo_metadata=packet.get("snapshot") or {"full_name": metadata.full_name, "language": metadata.language},
+                source_files=[
+                    {"path": f.path, "language": f.language, "content": f.content}
+                    for f in fetched_files
+                ],
+                prior_findings=prior_findings_payload,
+            )
+            if irys_res.ok and irys_res.report_markdown:
+                reply = irys_res.report_markdown
+                code_example = None
+                sources = default_sources
+                provider_used = "irys_stateful_swarms_gemini"
+                verification = "ai_suggestion"
+                irys_used = True
+                trace.append(
+                    f"IrysStatefulSwarms: completed real runtime synthesis ({irys_res.tokens_used or 0} tok, {irys_res.wall_clock_seconds:.1f}s)"
+                )
+            else:
+                irys_fallback = irys_res.error
+                trace.append(f"IrysStatefulSwarms: unavailable ({irys_res.status}); falling back cleanly")
 
-        if ai_res.is_ai_generated and ai_res.data is not None:
+        if not irys_used:
+            ai_res = await generate_structured(
+                ChatLLMOutput,
+                sys_prompt,
+                user_prompt,
+                provider=provider,
+            )
+            code_example = None
+            sources = default_sources
+        else:
+            from app.ai import AIResult
+            ai_res = AIResult(data=None, provider_used="irys_stateful_swarms_gemini", is_ai_generated=True, fallback_reason=None)
+
+        if irys_used:
+            pass
+        elif ai_res.is_ai_generated and ai_res.data is not None:
             reply = ai_res.data.reply
             code_example = ai_res.data.code_example
             provider_used = ai_res.provider_used
@@ -891,4 +944,12 @@ class ResponseSynthesisAgent:
                 started_at=started_at,
                 error=sync_err,
             )
-        return reply, sources, code_example, provider_used, verification, trace, ai_res.fallback_reason
+        return (
+            reply,
+            sources,
+            code_example,
+            provider_used,
+            verification,
+            trace,
+            irys_fallback or ai_res.fallback_reason,
+        )
