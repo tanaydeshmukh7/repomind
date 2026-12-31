@@ -1,6 +1,7 @@
 import type {
   AnalyzeRepoResponse,
   BlackboardActivityResponse,
+  BlackboardActivityResyncResponse,
   BlackboardInitResponse,
   BlackboardStatusResponse,
   BlackboardSyncResponse,
@@ -148,6 +149,20 @@ export const api = {
       body: JSON.stringify({
         ...(blackboardId ? { blackboard_id: blackboardId } : {}),
         retarget_to_active: retargetToActive,
+      }),
+    }),
+
+  resyncBlackboardActivity: (
+    action: 'mark_synced' | 'clear' = 'mark_synced',
+    blackboardId?: string,
+    clearStaleLogs = true
+  ) =>
+    request<BlackboardActivityResyncResponse>('/api/blackboard/activity/resync', {
+      method: 'POST',
+      body: JSON.stringify({
+        action,
+        ...(blackboardId ? { blackboard_id: blackboardId } : {}),
+        clear_stale_logs: clearStaleLogs,
       }),
     }),
 

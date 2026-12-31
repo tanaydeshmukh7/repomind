@@ -366,6 +366,7 @@ class AgentExecution(BaseModel):
     execution_id: str
     agent: str
     repo_key: str
+    session_id: Optional[str] = None
     blackboard_id: Optional[str] = None
     operation: str
     status: Literal["completed", "cached", "failed", "skipped"] = "completed"

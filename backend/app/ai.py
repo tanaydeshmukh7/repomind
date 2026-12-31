@@ -596,6 +596,57 @@ def get_integration_status() -> IntegrationStatus:
     irys_adapter = DedicatedIrysAdapter()
     irys_details = irys_adapter.safe_status_dict()
 
+    # Check whether the self-hosted Gemini-powered Irys Stateful Swarms runtime is configured
+    # without spawning a subprocess probe during sync status checks.
+    from app.irys_swarms_runtime import get_irys_swarms_runtime
+    swarms_rt = get_irys_swarms_runtime()
+    swarms_files_ok, _ = swarms_rt._runtime_files_present()
+    swarms_gemini_ready = bool(swarms_files_ok and settings.gemini_configured and swarms_rt._last_gemini_status == "valid")
+    swarms_configured = bool(swarms_files_ok and settings.gemini_configured)
+
+    # Enrich use-case routing metadata so UI does not falsely show "Pending API" when
+    # a live AI_PROVIDER or Gemini-powered Irys Stateful Swarms runtime is already ready.
+    active_ai_route: Optional[str] = None
+    if provider.is_live_llm:
+        active_ai_route = provider.label
+    elif swarms_gemini_ready or swarms_configured:
+        active_ai_route = "Irys Stateful Swarms (Gemini)"
+
+    enriched_use_cases = []
+    for uc in irys_details.get("use_cases", []):
+        item = dict(uc)
+        if item.get("status") == "active_local_blackboard":
+            item["routing_status"] = "active_local_blackboard"
+            item["routed_via"] = "Blackboard MCP / Local Blackboard"
+            item["routing_label"] = "Active (local blackboard)"
+        elif provider.is_live_llm:
+            item["routing_status"] = "active_provider"
+            item["routed_via"] = provider.label
+            item["routing_label"] = f"Active ({provider.name})"
+        elif swarms_gemini_ready:
+            item["routing_status"] = "active_swarms_gemini"
+            item["routed_via"] = "Irys Stateful Swarms (Gemini)"
+            item["routing_label"] = "Active (Irys Swarms · Gemini)"
+        elif swarms_configured:
+            item["routing_status"] = "active_swarms_gemini"
+            item["routed_via"] = "Irys Stateful Swarms (Gemini)"
+            item["routing_label"] = "Routed to Gemini (verify key)"
+        elif choice == "irys":
+            item["routing_status"] = "pending_api"
+            item["routed_via"] = None
+            item["routing_label"] = "Interface ready · Pending API"
+        else:
+            item["routing_status"] = "optional_pending_api"
+            item["routed_via"] = "Local Static & Heuristic Engine"
+            item["routing_label"] = "Local engine · Hosted API optional"
+        enriched_use_cases.append(item)
+
+    irys_details["use_cases"] = enriched_use_cases
+    irys_details["hosted_irys_optional"] = choice != "irys"
+    irys_details["active_ai_route"] = active_ai_route
+    irys_details["irys_swarms_configured"] = swarms_configured
+    irys_details["irys_swarms_gemini_ready"] = swarms_gemini_ready
+
     if provider.is_live_llm:
         mode = "live_llm"
     elif choice == "irys":
@@ -611,7 +662,12 @@ def get_integration_status() -> IntegrationStatus:
     irys_note = (
         "Local Stateful Swarms blackboard architecture (modeled after github.com/dl1683/irys-stateful-swarms) "
         "is active for shared persistent agent state and SHA-based file caching. "
-        "Hosted Irys AI API status: integration pending — RepoMind intentionally does NOT invent endpoints "
+        + (
+            f"AI analysis use cases are actively routed via {active_ai_route}. "
+            if active_ai_route
+            else ""
+        )
+        + "Hosted Irys AI API is optional and non-blocking — RepoMind intentionally does NOT invent endpoints "
         "until official credentials and verified endpoint specs from https://www.irys.ai/irys-api are configured."
     )
 

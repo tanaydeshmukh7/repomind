@@ -9,6 +9,7 @@ from app.blackboard.agent_bridge import ActivityStore, AgentBlackboardBridge
 from app.blackboard.base import BlackboardError
 from app.blackboard.irys_mcp_adapter import IrysMcpAdapter
 from app.blackboard.local_adapter import LocalBlackboardAdapter
+from app.blackboard.models import utc_now_iso
 from app.blackboard.registry import BlackboardRegistry
 from app.blackboard.supabase_store import SupabaseStore
 from app.blackboard.sync_manager import SyncManager
@@ -95,47 +96,74 @@ class BlackboardService:
         repo_key: str,
         *,
         blackboard_id: Optional[str] = None,
+        session_id: Optional[str] = None,
     ) -> AgentBlackboardBridge:
         """
-        Resolve a safe local unified blackboard ID for agent writes without touching
-        any external blackboard (such as ff5a35c2) or legacy JSON files.
+        Resolve and initialize a safe, isolated local unified blackboard ID plus verified
+        remote MCP board mapping BEFORE any agent attempts to read or sync findings.
         """
         settings = get_settings()
-        safe_key = repo_key.lower().replace("/", "__").replace("..", "")
+        norm_repo = repo_key.strip().lower()
+        safe_key = norm_repo.replace("/", "__").replace("..", "")
         bb_id = _safe_blackboard_id(blackboard_id) or f"repo-{safe_key}"
         try:
             existing = await self.local.get_state(bb_id, max_entries=1)
             if existing.adapter == "local_legacy_readonly":
                 # Keep legacy JSON strictly untouched; use separate unified ID
                 bb_id = f"unified-{safe_key}"
-                await self._ensure_local_bb(bb_id, f"RepoMind analysis: {repo_key}")
+                await self._ensure_local_bb(bb_id, f"RepoMind analysis: {norm_repo}", repo_key=norm_repo)
         except BlackboardError:
-            await self._ensure_local_bb(bb_id, f"RepoMind analysis: {repo_key}")
+            await self._ensure_local_bb(bb_id, f"RepoMind analysis: {norm_repo}", repo_key=norm_repo)
 
-        remote_id = _safe_blackboard_id(settings.blackboard_default_id) or self.sync_manager.active_blackboard_id
+        remote_id = (
+            _safe_blackboard_id(settings.blackboard_default_id)
+            or self.sync_manager.active_blackboard_id
+            or self.sync_manager.repo_blackboard_map.get(norm_repo)
+        )
+        if self.mcp is not None:
+            ensured = await self.sync_manager.ensure_remote_blackboard(
+                remote_id,
+                repo_key=norm_repo,
+                session_id=session_id,
+                task_hint="RepoMind — Local Repository Intelligence Blackboard",
+            )
+            if ensured:
+                remote_id = ensured
+                self.registry.active_blackboard_id = ensured
+        logger.info(
+            "blackboard_bridge_ready repo=%s session=%s bb_local=%s bb_remote=%s",
+            norm_repo,
+            session_id or "-",
+            bb_id,
+            remote_id or "none",
+        )
         return AgentBlackboardBridge(
             blackboard_id=bb_id,
             adapter=self.local,
             sync_manager=self.sync_manager,
             remote_blackboard_id=remote_id,
             activity_store=self.activity_store,
+            repo_key=norm_repo,
+            session_id=session_id,
         )
 
-    async def _ensure_local_bb(self, bb_id: str, task: str) -> None:
-        # Ensure deterministic ID without mutating legacy store
-        if not self.local._state_path(bb_id).exists():
-            raw = {
-                "id": bb_id,
-                "task": task,
-                "iteration": 0,
-                "entries": [],
-                "signals": [],
-                "documents": [],
-                "metadata": {"source": "repomind_runtime"},
-                "created_at": "",
-                "updated_at": "",
-            }
-            self.local._save_raw(raw)
+    async def _ensure_local_bb(self, bb_id: str, task: str, *, repo_key: Optional[str] = None) -> None:
+        # Ensure deterministic ID without mutating legacy store (thread-safe per board)
+        with self.local._board_lock(bb_id):
+            if not self.local._state_path(bb_id).exists():
+                now = utc_now_iso()
+                raw = {
+                    "id": bb_id,
+                    "task": task,
+                    "iteration": 0,
+                    "entries": [],
+                    "signals": [],
+                    "documents": [],
+                    "metadata": {"source": "repomind_runtime", "repo_key": repo_key or ""},
+                    "created_at": now,
+                    "updated_at": now,
+                }
+                self.local._save_raw(raw)
 
     async def get_status(self, *, probe_mcp: bool = True) -> Dict[str, Any]:
         settings = get_settings()
@@ -152,6 +180,11 @@ class BlackboardService:
 
         # Self-hosted Irys Stateful Swarms open-source Python runtime (separate from Hosted Irys AI)
         irys_runtime_status = await get_irys_swarms_runtime().get_status(probe=probe_mcp, verify_gemini=False)
+        latest_exec = self.activity_store.latest_completed()
+        irys_runtime_status["last_completed_execution_at"] = (
+            (latest_exec.finished_at or latest_exec.started_at) if latest_exec else None
+        )
+        irys_runtime_status["last_completed_execution_agent"] = latest_exec.agent if latest_exec else None
 
         # Supabase persistence status (explicitly separate; never claims connected without real verification)
         supabase_status = self.supabase_store.get_status_dict()
@@ -299,12 +332,67 @@ class BlackboardService:
             }
             for log in reversed(raw_logs[-safe_limit:])
         ]
+        all_executions = self.activity_store.read(limit=self.activity_store.max_entries)
+        failed_sync_count = sum(1 for ex in all_executions if ex.sync_status == "failed")
+        failed_not_found_count = sum(
+            1
+            for ex in all_executions
+            if ex.sync_status == "failed" and ex.error and "blackboard not found" in ex.error.lower()
+        )
         return {
             "executions": executions,
             "sync_logs": sync_logs,
             "total_executions": len(executions),
             "total_sync_logs": len(sync_logs),
             "pending_sync_ops": sync_st.pending_ops,
+            "failed_sync_count": failed_sync_count,
+            "failed_not_found_count": failed_not_found_count,
+        }
+
+    async def resync_and_cleanup_activity(
+        self,
+        *,
+        action: str = "mark_synced",
+        blackboard_id: Optional[str] = None,
+        clear_stale_logs: bool = True,
+    ) -> Dict[str, Any]:
+        """
+        Flush any pending sync queue ops (auto-initializing or reusing the active remote board)
+        and reconcile/clear historical 'Blackboard not found' execution records & sync warnings.
+        """
+        safe_action = action if action in ("mark_synced", "clear") else "mark_synced"
+        target_bb = _safe_blackboard_id(blackboard_id) or self.sync_manager.active_blackboard_id
+        if self.mcp is not None:
+            ensured = await self.sync_manager.ensure_remote_blackboard(target_bb)
+            if ensured:
+                target_bb = ensured
+                self.registry.active_blackboard_id = ensured
+
+        flush_outcome = await self.sync_manager.flush_pending(retarget_blackboard_id=target_bb)
+
+        reconciled = 0
+        cleared_logs = 0
+        if flush_outcome.remaining_pending == 0 or safe_action == "clear":
+            reconciled = self.activity_store.reconcile_failed_sync(
+                action=safe_action,
+                only_blackboard_not_found=True,
+            )
+            if clear_stale_logs:
+                cleared_logs = self.sync_manager.clear_resolved_not_found_logs()
+
+        remaining_execs = self.activity_store.read(limit=self.activity_store.max_entries)
+        remaining_failed = sum(1 for ex in remaining_execs if ex.sync_status == "failed")
+        return {
+            "status": flush_outcome.status,
+            "action": safe_action,
+            "active_blackboard_id": target_bb,
+            "synced_entries": flush_outcome.synced_entries,
+            "skipped_duplicates": flush_outcome.skipped_duplicates,
+            "remaining_pending": flush_outcome.remaining_pending,
+            "reconciled_executions": reconciled,
+            "cleared_logs": cleared_logs,
+            "remaining_failed_executions": remaining_failed,
+            "error": sanitize_public_text(flush_outcome.error),
         }
 
     async def initialize_blackboard(

@@ -75,16 +75,19 @@ Frontend env (`frontend/.env`):
 
 ## Render Deployment Instructions
 
-`backend/render.yaml` deploys the FastAPI service (`runtime: python`, `healthCheckPath: /api/health`):
+`backend/render.yaml` deploys the FastAPI service (`runtime: python`, `startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT`, `healthCheckPath: /api/health`):
 
-1. Connect the repository to Render with root directory `backend`.
-2. Set environment variables:
+1. Connect `tanaydeshmukh7/repomind` (branch `main`) to Render with **Root Directory** set to `backend`.
+2. Set required environment variables in Render Dashboard:
    - `APP_ENV=production`
    - `REPO_MIND_MODE=deployed`
    - `API_AUTH_TOKEN=<strong-random-token>` (**mandatory** — startup fails closed without it)
-   - `ALLOWED_ORIGINS=https://<your-vercel-app>.vercel.app`
-   - Optional: `GITHUB_TOKEN`, `AI_PROVIDER`, `AI_API_KEY` / `GEMINI_API_KEY`, `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`
-3. Deploy the frontend to Vercel with root directory `frontend`, framework preset **Vite**, output `dist`, and `VITE_API_BASE_URL` pointing to your Render URL (`frontend/vercel.json` handles SPA rewrites).
+   - `ALLOWED_ORIGINS=https://<your-vercel-app>.vercel.app` (trailing slashes are stripped automatically)
+   - `BLACKBOARD_MCP_ENABLED=false` (stdio MCP cannot run on Render Python runtime)
+   - `IRYS_SWARMS_ENABLED=false` (optional local Python 3.12/3.13 CLI venv is not present on Render)
+   - Optional integrations: `GITHUB_TOKEN`, `AI_PROVIDER`, `AI_API_KEY`, `AI_BASE_URL`, `AI_MODEL`, `GEMINI_API_KEY`, `GEMINI_MODEL`, `IRYS_API_KEY`, `IRYS_API_BASE_URL`, `IRYS_MODEL`, `IRYS_PROTOCOL_VERIFIED`, `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`
+3. Deploy the frontend to Vercel with **Root Directory** set to `frontend`, framework preset **Vite**, build command `npm run build`, output directory `dist`, and `VITE_API_BASE_URL` pointing to your Render URL (`frontend/vercel.json` handles SPA rewrites and security headers).
+4. Note: NEVER put `API_AUTH_TOKEN`, `SUPABASE_SERVICE_ROLE_KEY`, `GEMINI_API_KEY`, `GITHUB_TOKEN`, or `IRYS_API_KEY` into Vercel `VITE_*` variables.
 
 ## Security & Production Limitations
 

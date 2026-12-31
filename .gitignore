@@ -15,7 +15,13 @@ build/
 .env.local
 .env.*.local
 backend/.env
+backend/.env.local
+backend/.env.*.local
 frontend/.env
+frontend/.env.local
+frontend/.env.*.local
+.vercel/
+frontend/.vercel/
 
 # Local runtime blackboard artifacts
 backend/data/blackboards/*.json

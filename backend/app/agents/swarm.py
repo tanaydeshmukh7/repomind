@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import time
 from typing import Any, Dict, List, Optional
 
@@ -219,8 +220,13 @@ class CodeAnalysisAgent:
     ) -> tuple[Dict[str, Any], str, bool, Optional[str]]:
         started_perf = time.perf_counter()
         started_at = utc_now_iso()
+        prior_ctx_note = ""
         if unified_bridge is not None:
-            await unified_bridge.read_context()
+            prior_ctx = await unified_bridge.read_context()
+            if prior_ctx and prior_ctx.entries:
+                prior_ctx_note = "Prior repo findings:\n" + "\n".join(
+                    f"- [{e.type}] {e.content[:180]}" for e in prior_ctx.entries[:4]
+                ) + "\n"
 
         if not force_refresh:
             cached = bb.get_cached_explanation(file_obj.path, file_obj.sha, level, symbol)
@@ -253,6 +259,7 @@ class CodeAnalysisAgent:
             "Only reference symbols and imports that appear in the provided code."
         )
         user_prompt = (
+            f"{prior_ctx_note}"
             f"File: {file_obj.path}\nLanguage: {file_obj.language}\n"
             f"Target symbol: {symbol or 'entire file'}\n"
             f"Audience level: {level}\n"
@@ -403,8 +410,13 @@ class BugDetectionAgent:
     ) -> tuple[List[BugFinding], bool, str, Optional[str]]:
         started_perf = time.perf_counter()
         started_at = utc_now_iso()
+        prior_ctx_note = ""
         if unified_bridge is not None:
-            await unified_bridge.read_context()
+            prior_ctx = await unified_bridge.read_context()
+            if prior_ctx and prior_ctx.entries:
+                prior_ctx_note = "Prior repo findings:\n" + "\n".join(
+                    f"- [{e.type}] {e.content[:180]}" for e in prior_ctx.entries[:4]
+                ) + "\n"
 
         if not force_refresh:
             cached = bb.get_cached_bugs(file_obj.path, file_obj.sha)
@@ -436,6 +448,7 @@ class BugDetectionAgent:
             "If no bugs are obvious, return {\"findings\": []}."
         )
         user_prompt = (
+            f"{prior_ctx_note}"
             f"File: {file_obj.path} (total lines: {max_line})\nLanguage: {file_obj.language}\n"
             f"Line-numbered code:\n```{file_obj.language}\n{_number_lines(file_obj.content, max_lines=220)[:8500]}\n```"
         )
@@ -542,8 +555,21 @@ class ContributionRecommendationAgent:
     ) -> tuple[List[ContributionIdea], List[RoadmapStep], str, Optional[str]]:
         started_perf = time.perf_counter()
         started_at = utc_now_iso()
+        prior_findings_block = ""
         if unified_bridge is not None:
-            await unified_bridge.read_context()
+            prior_ctx = await unified_bridge.read_context()
+            if prior_ctx and prior_ctx.entries:
+                prior_lines = [
+                    f"- [{e.type}] {e.label or e.id}: {e.content[:180]}"
+                    for e in prior_ctx.entries[:8]
+                ]
+                prior_findings_block = "Prior shared blackboard findings:\n" + "\n".join(prior_lines) + "\n"
+        elif bb.records:
+            prior_lines = [
+                f"- [{r.get('kind', 'observation')}] {str(r.get('summary', ''))[:180]}"
+                for r in bb.records[-6:]
+            ]
+            prior_findings_block = "Prior shared blackboard findings:\n" + "\n".join(prior_lines) + "\n"
         stats = compute_repo_stats(tree, metadata)
         local_ideas, local_roadmap = generate_local_contributions(metadata, tree, stats)
         blob_paths = [n.path for n in tree if n.type == "blob"]
@@ -565,6 +591,7 @@ class ContributionRecommendationAgent:
         user_prompt = (
             f"Repository: {metadata.full_name} ({metadata.language or 'mixed'})\n"
             f"Stats: {stats['total_files']} files, {stats['code_files']} code, {stats['test_files']} tests, {stats['doc_files']} docs\n"
+            f"{prior_findings_block}"
             f"Open issues:\n{issues_excerpt}\n\n"
             f"Sample repository files (use exact paths):\n" + "\n".join(blob_paths[:60])
         )
@@ -917,6 +944,7 @@ class ResponseSynthesisAgent:
             verification_status=verification,  # type: ignore[arg-type]
         )
         if unified_bridge is not None:
+            q_hash = hashlib.sha256(f"{metadata.repo_key}|{' '.join(message.strip().lower().split())}".encode("utf-8")).hexdigest()[:12]
             syn_entry = EntryInput(
                 type="analysis",
                 label=f"Chat synthesis: {message[:40]}"[:60],
@@ -928,6 +956,7 @@ class ResponseSynthesisAgent:
                 confidence=0.75 if verification == "ai_suggestion" else 0.6,
                 tags=["chat", "synthesis", metadata.repo_key],
                 verification_status=verification,  # type: ignore[arg-type]
+                external_id=f"{metadata.repo_key}:chat:{q_hash}",
                 metadata={"repo_key": metadata.repo_key, "timestamp": utc_now_iso()},
             )
             persisted, sync_status, sync_err = await unified_bridge.persist_entries([syn_entry], worker_id=self.name)

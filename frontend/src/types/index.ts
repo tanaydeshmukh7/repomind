@@ -257,6 +257,14 @@ export interface IrysUseCaseInfo {
   title: string;
   description: string;
   status: 'interface_ready_pending_api' | 'active_local_blackboard';
+  routing_status?:
+    | 'active_local_blackboard'
+    | 'active_provider'
+    | 'active_swarms_gemini'
+    | 'pending_api'
+    | 'optional_pending_api';
+  routed_via?: string | null;
+  routing_label?: string;
 }
 
 export interface IrysDetails {
@@ -274,6 +282,10 @@ export interface IrysDetails {
   pending_requirements: string[];
   use_cases: IrysUseCaseInfo[];
   last_error: string | null;
+  hosted_irys_optional?: boolean;
+  active_ai_route?: string | null;
+  irys_swarms_configured?: boolean;
+  irys_swarms_gemini_ready?: boolean;
 }
 
 export interface TokenUsageInfo {
@@ -390,6 +402,8 @@ export interface IrysSwarmsRuntimeStatus {
   timeout_seconds: number;
   last_success_at: string | null;
   last_task_id: string | null;
+  last_completed_execution_at?: string | null;
+  last_completed_execution_agent?: string | null;
   error: string | null;
 }
 
@@ -500,6 +514,21 @@ export interface BlackboardActivityResponse {
   total_executions: number;
   total_sync_logs: number;
   pending_sync_ops: number;
+  failed_sync_count?: number;
+  failed_not_found_count?: number;
+}
+
+export interface BlackboardActivityResyncResponse {
+  status: string;
+  action: string;
+  active_blackboard_id: string | null;
+  synced_entries: number;
+  skipped_duplicates: number;
+  remaining_pending: number;
+  reconciled_executions: number;
+  cleared_logs: number;
+  remaining_failed_executions: number;
+  error: string | null;
 }
 
 export interface BlackboardSyncResponse {

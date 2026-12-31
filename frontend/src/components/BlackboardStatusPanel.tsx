@@ -13,6 +13,7 @@ import {
 import { api } from '../services/api';
 import type {
   BlackboardActivityResponse,
+  BlackboardActivityResyncResponse,
   BlackboardInitResponse,
   BlackboardStatusResponse,
   BlackboardSyncResponse,
@@ -65,11 +66,13 @@ export function BlackboardStatusPanel() {
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  const [resyncingActivity, setResyncingActivity] = useState(false);
   const [initializing, setInitializing] = useState(false);
   const [testingIrys, setTestingIrys] = useState(false);
   const [testingSupabase, setTestingSupabase] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [syncResult, setSyncResult] = useState<BlackboardSyncResponse | null>(null);
+  const [activityResyncResult, setActivityResyncResult] = useState<BlackboardActivityResyncResponse | null>(null);
   const [initResult, setInitResult] = useState<BlackboardInitResponse | null>(null);
   const [irysTestResult, setIrysTestResult] = useState<IrysSwarmsTestResponse | null>(null);
   const [supabaseTestResult, setSupabaseTestResult] = useState<BlackboardStatusResponse['supabase'] | null>(null);
@@ -150,6 +153,25 @@ export function BlackboardStatusPanel() {
     }
   };
 
+  const handleResyncActivity = async (action: 'mark_synced' | 'clear' = 'mark_synced') => {
+    setResyncingActivity(true);
+    setError(null);
+    setActivityResyncResult(null);
+    try {
+      const res = await api.resyncBlackboardActivity(
+        action,
+        bbStatus?.active_blackboard_id || undefined,
+        true
+      );
+      setActivityResyncResult(res);
+      await handleProbeMcp();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to resync historical activity logs.');
+    } finally {
+      setResyncingActivity(false);
+    }
+  };
+
   const handleTestIrysRuntime = async () => {
     setTestingIrys(true);
     setError(null);
@@ -185,6 +207,24 @@ export function BlackboardStatusPanel() {
   }, [loadAll]);
 
   const metricValue = (val: number | null | undefined) => (val === null || val === undefined ? '—' : String(val));
+
+  const latestCompletedActivity = activity?.executions.find((ex) => ex.status === 'completed') || null;
+  const lastIrysRunTs =
+    bbStatus?.irys_stateful_swarms?.last_success_at ||
+    bbStatus?.irys_stateful_swarms?.last_completed_execution_at ||
+    latestCompletedActivity?.finished_at ||
+    latestCompletedActivity?.started_at ||
+    null;
+  const lastIrysRunAgent = bbStatus?.irys_stateful_swarms?.last_success_at
+    ? null
+    : bbStatus?.irys_stateful_swarms?.last_completed_execution_agent ||
+      latestCompletedActivity?.agent ||
+      null;
+  const failedNotFoundCount =
+    activity?.failed_not_found_count ??
+    (activity?.executions.filter(
+      (ex) => ex.sync_status === 'failed' && Boolean(ex.error?.toLowerCase().includes('blackboard not found'))
+    ).length || 0);
 
   return (
     <div className="space-y-5">
@@ -311,8 +351,8 @@ export function BlackboardStatusPanel() {
                   </p>
                   <p className="mt-1 text-[11px] text-[#8b949e]">
                     Open-source <code className="font-mono text-[#c9d1d9]">dl1683/irys-stateful-swarms</code>
-                    {bbStatus.irys_stateful_swarms?.last_success_at
-                      ? ` · Last run: ${formatTs(bbStatus.irys_stateful_swarms.last_success_at)}`
+                    {lastIrysRunTs
+                      ? ` · Last run: ${formatTs(lastIrysRunTs)}${lastIrysRunAgent ? ` (${lastIrysRunAgent})` : ''}`
                       : ' · Last run: Never'}
                   </p>
                   {bbStatus.irys_stateful_swarms?.error && (
@@ -397,15 +437,22 @@ export function BlackboardStatusPanel() {
                 <div className="rounded-md border border-[#30363d] bg-[#0d1117] p-3">
                   <div className="flex items-center justify-between gap-2">
                     <span className="font-semibold text-[#e6edf3]">4. Hosted Irys AI</span>
-                    <Badge tone={statusTone(bbStatus.hosted_irys_ai.connection_state)}>
-                      {bbStatus.hosted_irys_ai.connection_state_label}
+                    <Badge
+                      tone={
+                        bbStatus.hosted_irys_ai.connection_state === 'not_configured'
+                          ? 'default'
+                          : statusTone(bbStatus.hosted_irys_ai.connection_state)
+                      }
+                    >
+                      {bbStatus.hosted_irys_ai.connection_state === 'not_configured'
+                        ? 'Optional · Not configured'
+                        : bbStatus.hosted_irys_ai.connection_state_label}
                     </Badge>
                   </div>
                   <p className="mt-1.5 text-[11px] text-[#8b949e]">
-                    Separate commercial inference API · Protocol verified:{' '}
-                    <code className="font-mono text-[#c9d1d9]">
-                      {bbStatus.hosted_irys_ai.protocol_verified ? 'yes' : 'no'}
-                    </code>
+                    Optional commercial inference API (non-blocking) · Active workflows use{' '}
+                    <code className="font-mono text-[#c9d1d9]">Irys Stateful Swarms (Gemini)</code> or configured{' '}
+                    <code className="font-mono text-[#c9d1d9]">AI_PROVIDER</code>.
                   </p>
                 </div>
               </div>
@@ -515,26 +562,65 @@ export function BlackboardStatusPanel() {
           }
           subtitle="Real persisted AgentExecution audit trail and synchronization logs"
           action={
-            <div className="flex items-center gap-1 rounded-md border border-[#30363d] bg-[#0d1117] p-0.5 text-[11px]">
-              <button
-                type="button"
-                onClick={() => setActiveTab('executions')}
-                className={`rounded px-2 py-1 ${activeTab === 'executions' ? 'bg-[#21262d] text-[#e6edf3]' : 'text-[#8b949e] hover:text-[#e6edf3]'}`}
-              >
-                Agents ({activity?.total_executions ?? 0})
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveTab('sync_logs')}
-                className={`rounded px-2 py-1 ${activeTab === 'sync_logs' ? 'bg-[#21262d] text-[#e6edf3]' : 'text-[#8b949e] hover:text-[#e6edf3]'}`}
-              >
-                Sync Logs ({activity?.total_sync_logs ?? 0})
-              </button>
+            <div className="flex flex-wrap items-center gap-2">
+              {failedNotFoundCount > 0 && (
+                <>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => handleResyncActivity('mark_synced')}
+                    disabled={resyncingActivity || loading}
+                  >
+                    {resyncingActivity ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <RefreshCw className="h-3 w-3" />
+                    )}
+                    Resync Failed ({failedNotFoundCount})
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => handleResyncActivity('clear')}
+                    disabled={resyncingActivity || loading}
+                  >
+                    Clear Stale
+                  </Button>
+                </>
+              )}
+              <div className="flex items-center gap-1 rounded-md border border-[#30363d] bg-[#0d1117] p-0.5 text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('executions')}
+                  className={`rounded px-2 py-1 ${activeTab === 'executions' ? 'bg-[#21262d] text-[#e6edf3]' : 'text-[#8b949e] hover:text-[#e6edf3]'}`}
+                >
+                  Agents ({activity?.total_executions ?? 0})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('sync_logs')}
+                  className={`rounded px-2 py-1 ${activeTab === 'sync_logs' ? 'bg-[#21262d] text-[#e6edf3]' : 'text-[#8b949e] hover:text-[#e6edf3]'}`}
+                >
+                  Sync Logs ({activity?.total_sync_logs ?? 0})
+                </button>
+              </div>
             </div>
           }
         />
 
-        <div className="p-4 text-xs">
+        <div className="space-y-3 p-4 text-xs">
+          {activityResyncResult && (
+            <div className="flex flex-wrap items-center gap-2 rounded-md border border-[#30363d] bg-[#0d1117] px-3 py-2 text-[11px] text-[#c9d1d9]">
+              <CheckCircle2 className="h-3.5 w-3.5 text-[#3fb950]" />
+              <span>
+                Activity resync ({activityResyncResult.action}): reconciled{' '}
+                <strong>{activityResyncResult.reconciled_executions}</strong> record(s), cleared{' '}
+                <strong>{activityResyncResult.cleared_logs}</strong> stale log(s),{' '}
+                {activityResyncResult.remaining_pending} pending op(s).
+                {activityResyncResult.error ? ` — ${activityResyncResult.error}` : ''}
+              </span>
+            </div>
+          )}
           {loading ? (
             <div className="flex items-center gap-2 py-3 text-[#8b949e]">
               <Loader2 className="h-4 w-4 animate-spin" />

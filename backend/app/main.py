@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+import uuid
 from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional
 
@@ -59,7 +60,25 @@ logger = logging.getLogger("repomind.api")
 async def lifespan(_: FastAPI):
     current = get_settings()
     current.validate_startup()
-    yield
+    logger.info(
+        "repomind_startup env=%s mode=%s provider=%s supabase=%s mcp_enabled=%s cors_origins=%s",
+        current.app_env,
+        current.repo_mind_mode,
+        current.ai_provider,
+        current.supabase_configured,
+        current.blackboard_mcp_enabled,
+        current.cors_origins,
+    )
+    try:
+        yield
+    finally:
+        try:
+            svc = get_blackboard_service()
+            mcp = getattr(svc, "mcp", None)
+            if mcp is not None and getattr(mcp, "_transport", None) is not None:
+                await mcp.close()
+        except Exception as exc:
+            logger.warning("Graceful MCP shutdown error: %s", type(exc).__name__)
 
 
 app = FastAPI(
@@ -85,6 +104,12 @@ class BlackboardSyncRequest(BaseModel):
     retarget_to_active: bool = False
 
 
+class BlackboardActivityResyncRequest(BaseModel):
+    action: str = "mark_synced"
+    blackboard_id: Optional[str] = None
+    clear_stale_logs: bool = True
+
+
 class BlackboardInitializeRequest(BaseModel):
     confirm: bool = False
     task: str = "RepoMind — Local Repository Intelligence Blackboard"
@@ -102,6 +127,31 @@ analysis_agent = CodeAnalysisAgent()
 bug_agent = BugDetectionAgent()
 contribution_agent = ContributionRecommendationAgent()
 synthesis_agent = ResponseSynthesisAgent()
+
+
+async def _load_swarm_blackboard(repo_key: str) -> SwarmBlackboard:
+    """Load local SwarmBlackboard and hydrate from Supabase if local file is missing after restart."""
+    sb = None
+    try:
+        sb = getattr(get_blackboard_service(), "supabase_store", None)
+    except Exception as exc:
+        logger.warning("Blackboard service unavailable while loading %s: %s", repo_key, type(exc).__name__)
+    bb = SwarmBlackboard(repo_key, supabase_store=sb)
+    if not bb._has_local_file and sb is not None and getattr(sb, "configured", False):
+        try:
+            await bb.hydrate_from_supabase(store=sb)
+        except Exception as exc:
+            logger.warning("Supabase hydration skipped for %s: %s", repo_key, type(exc).__name__)
+    return bb
+
+
+async def _build_bridge(repo_key: str, *, session_id: Optional[str] = None):
+    """Build a unified blackboard bridge while staying compatible with minimal test doubles."""
+    svc = get_blackboard_service()
+    try:
+        return await svc.build_bridge(repo_key, session_id=session_id)
+    except TypeError:
+        return await svc.build_bridge(repo_key)
 
 
 @app.exception_handler(GitHubError)
@@ -194,13 +244,14 @@ async def analyze_repository(payload: AnalyzeRepoRequest) -> AnalyzeRepoResponse
     if not metadata.languages and tree:
         warnings.append("GitHub language breakdown was unavailable; languages were estimated from file extensions.")
 
-    bb = SwarmBlackboard(repo_key)
+    session_id = f"analyze-{uuid.uuid4().hex[:8]}"
+    bb = await _load_swarm_blackboard(repo_key)
     bb.next_iteration()
     bridge = None
     try:
-        bridge = await get_blackboard_service().build_bridge(repo_key)
+        bridge = await _build_bridge(repo_key, session_id=session_id)
     except (BlackboardError, OSError) as exc:
-        logger.warning("Unified blackboard bridge unavailable for %s: %s", repo_key, exc)
+        logger.warning("Unified blackboard bridge unavailable repo=%s session=%s: %s", repo_key, session_id, exc)
         warnings.append("Blackboard persistence is temporarily unavailable; analysis completed without saving shared state.")
 
     stats, architecture, brief, provider_used, fallback_reason = await research_agent.run(
@@ -266,23 +317,24 @@ async def explain_code(payload: ExplainRequest) -> ExplainResponse:
     repo_key = canonical_repo_key(owner, repo)
     file_obj = await github.fetch_file(owner, repo, payload.file_path)
 
-    bb = SwarmBlackboard(repo_key)
+    session_id = f"explain-{uuid.uuid4().hex[:8]}"
+    bb = await _load_swarm_blackboard(repo_key)
     if payload.force_refresh or not bb.get_cached_explanation(file_obj.path, file_obj.sha, payload.level, payload.symbol):
         bb.next_iteration()
 
     bridge = None
     try:
-        bridge = await get_blackboard_service().build_bridge(repo_key)
+        bridge = await _build_bridge(repo_key, session_id=session_id)
     except (BlackboardError, OSError) as exc:
-        logger.warning("Unified blackboard bridge unavailable for explain %s: %s", repo_key, exc)
+        logger.warning("Unified blackboard bridge unavailable repo=%s session=%s: %s", repo_key, session_id, exc)
     result, provider_used, cached, fallback_reason = await analysis_agent.run(
         bb, file_obj, payload.level, payload.symbol, force_refresh=payload.force_refresh, unified_bridge=bridge
     )
     try:
         bb.save()
         await bb.sync_to_supabase()
-    except OSError as exc:
-        logger.warning("Blackboard save failed for explain %s: %s", repo_key, exc)
+    except Exception as exc:
+        logger.warning("Blackboard save/sync failed repo=%s session=%s: %s", repo_key, session_id, type(exc).__name__)
 
     return ExplainResponse(
         repo_key=repo_key,
@@ -313,7 +365,8 @@ async def scan_bugs(payload: BugScanRequest) -> BugScanResponse:
     if not file_paths:
         raise HTTPException(status_code=400, detail="Select at least one source file to scan.")
 
-    bb = SwarmBlackboard(repo_key)
+    session_id = f"bugs-{uuid.uuid4().hex[:8]}"
+    bb = await _load_swarm_blackboard(repo_key)
     bb.next_iteration()
 
     all_findings: List[BugFinding] = []
@@ -324,9 +377,9 @@ async def scan_bugs(payload: BugScanRequest) -> BugScanResponse:
 
     bridge = None
     try:
-        bridge = await get_blackboard_service().build_bridge(repo_key)
+        bridge = await _build_bridge(repo_key, session_id=session_id)
     except (BlackboardError, OSError) as exc:
-        logger.warning("Unified blackboard bridge unavailable for bugs %s: %s", repo_key, exc)
+        logger.warning("Unified blackboard bridge unavailable repo=%s session=%s: %s", repo_key, session_id, exc)
     for fp in file_paths[:8]:
         file_obj = await github.fetch_file(owner, repo, fp)
         findings, was_cached, provider_used, fb = await bug_agent.run(
@@ -344,8 +397,8 @@ async def scan_bugs(payload: BugScanRequest) -> BugScanResponse:
     try:
         bb.save()
         await bb.sync_to_supabase()
-    except OSError as exc:
-        logger.warning("Blackboard save failed for bugs %s: %s", repo_key, exc)
+    except Exception as exc:
+        logger.warning("Blackboard save/sync failed repo=%s session=%s: %s", repo_key, session_id, type(exc).__name__)
 
     summary = {"high": 0, "medium": 0, "low": 0, "info": 0, "verified_static": 0, "ai_or_heuristic": 0}
     for f in all_findings:
@@ -381,21 +434,22 @@ async def get_contributions(
     issues_task = github.fetch_issues(owner, repo, limit=30, force_refresh=force_refresh)
     (tree, _), issues = await asyncio.gather(tree_task, issues_task)
 
-    bb = SwarmBlackboard(repo_key)
+    session_id = f"contrib-{uuid.uuid4().hex[:8]}"
+    bb = await _load_swarm_blackboard(repo_key)
     bb.next_iteration()
     bridge = None
     try:
-        bridge = await get_blackboard_service().build_bridge(repo_key)
+        bridge = await _build_bridge(repo_key, session_id=session_id)
     except (BlackboardError, OSError) as exc:
-        logger.warning("Unified blackboard bridge unavailable for contributions %s: %s", repo_key, exc)
+        logger.warning("Unified blackboard bridge unavailable repo=%s session=%s: %s", repo_key, session_id, exc)
     ideas, roadmap, provider_used, fallback_reason = await contribution_agent.run(
         bb, metadata, tree, issues, unified_bridge=bridge
     )
     try:
         bb.save()
         await bb.sync_to_supabase()
-    except OSError as exc:
-        logger.warning("Blackboard save failed for contributions %s: %s", repo_key, exc)
+    except Exception as exc:
+        logger.warning("Blackboard save/sync failed repo=%s session=%s: %s", repo_key, session_id, type(exc).__name__)
 
     beginner_issues = [i for i in issues if i.is_beginner_friendly]
     return ContributionsResponse(
@@ -426,13 +480,13 @@ async def repository_chat(payload: ChatRequest) -> ChatResponse:
         except GitHubError:
             continue
 
-    bb = SwarmBlackboard(repo_key)
+    bb = await _load_swarm_blackboard(repo_key)
     bb.next_iteration()
     bridge = None
     try:
-        bridge = await get_blackboard_service().build_bridge(repo_key)
+        bridge = await _build_bridge(repo_key, session_id=payload.session_id)
     except (BlackboardError, OSError) as exc:
-        logger.warning("Unified blackboard bridge unavailable for chat %s: %s", repo_key, exc)
+        logger.warning("Unified blackboard bridge unavailable repo=%s session=%s: %s", repo_key, payload.session_id, exc)
     reply, sources, code_example, provider_used, verification, trace, fallback_reason = await synthesis_agent.run(
         bb, metadata, payload.message, fetched, payload.history, unified_bridge=bridge
     )
@@ -456,8 +510,8 @@ async def repository_chat(payload: ChatRequest) -> ChatResponse:
                 provider=provider_used,
             )
         await bb.sync_to_supabase()
-    except OSError as exc:
-        logger.warning("Blackboard save failed for chat %s: %s", repo_key, exc)
+    except Exception as exc:
+        logger.warning("Blackboard save/sync failed repo=%s session=%s: %s", repo_key, payload.session_id, type(exc).__name__)
 
     return ChatResponse(
         repo_key=repo_key,
@@ -522,6 +576,19 @@ async def sync_blackboard(payload: Optional[BlackboardSyncRequest] = None) -> Di
     return await get_blackboard_service().trigger_sync(
         blackboard_id=bb_id,
         retarget_to_active=retarget,
+    )
+
+
+@app.post("/api/blackboard/activity/resync")
+async def resync_blackboard_activity(
+    payload: Optional[BlackboardActivityResyncRequest] = None,
+) -> Dict[str, Any]:
+    """Flush pending sync ops and reconcile or clear historical 'Blackboard not found' activity records."""
+    req = payload or BlackboardActivityResyncRequest()
+    return await get_blackboard_service().resync_and_cleanup_activity(
+        action=req.action,
+        blackboard_id=req.blackboard_id,
+        clear_stale_logs=req.clear_stale_logs,
     )
 
 

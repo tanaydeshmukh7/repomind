@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -137,6 +138,17 @@ class LocalBlackboardAdapter(BlackboardAdapter):
     ) -> None:
         self.store_dir = Path(store_dir)
         self.legacy_dir = Path(legacy_dir) if legacy_dir else None
+        self._locks_guard = threading.Lock()
+        self._board_locks: Dict[str, threading.Lock] = {}
+
+    def _board_lock(self, blackboard_id: str) -> threading.Lock:
+        clean = self._validate_id(blackboard_id)
+        with self._locks_guard:
+            lock = self._board_locks.get(clean)
+            if lock is None:
+                lock = threading.Lock()
+                self._board_locks[clean] = lock
+            return lock
 
     def _validate_id(self, blackboard_id: str) -> str:
         clean = (blackboard_id or "").strip()
@@ -444,24 +456,39 @@ class LocalBlackboardAdapter(BlackboardAdapter):
         text: str,
         sections: Optional[List[str]] = None,
     ) -> Document:
-        raw = self._require_raw(blackboard_id)
-        docs: List[Dict[str, Any]] = raw.setdefault("documents", [])
-        doc_id = f"doc_{len(docs) + 1}"
-        detected = list(sections) if sections else _extract_sections(text)
-        doc_dict = {
-            "id": doc_id,
-            "name": name,
-            "text": text,
-            "text_length": len(text),
-            "sections": detected,
-            "sections_read": [],
-            "read_status": "unread",
-        }
-        docs.append(doc_dict)
-        self._save_raw(raw)
-        return Document.from_mcp_dict(doc_dict)
+        with self._board_lock(blackboard_id):
+            raw = self._require_raw(blackboard_id)
+            docs: List[Dict[str, Any]] = raw.setdefault("documents", [])
+            # Avoid duplicate document registration when retrying idempotently
+            for existing in docs:
+                if existing.get("name") == name:
+                    return Document.from_mcp_dict(existing)
+            doc_id = f"doc_{len(docs) + 1}"
+            detected = list(sections) if sections else _extract_sections(text)
+            doc_dict = {
+                "id": doc_id,
+                "name": name,
+                "text": text,
+                "text_length": len(text),
+                "sections": detected,
+                "sections_read": [],
+                "read_status": "unread",
+            }
+            docs.append(doc_dict)
+            self._save_raw(raw)
+            return Document.from_mcp_dict(doc_dict)
 
     async def add_entries(
+        self,
+        blackboard_id: str,
+        entries: List[EntryInput],
+        *,
+        worker_id: str = "agent",
+    ) -> AddEntriesResult:
+        with self._board_lock(blackboard_id):
+            return self._add_entries_locked(blackboard_id, entries, worker_id=worker_id)
+
+    def _add_entries_locked(
         self,
         blackboard_id: str,
         entries: List[EntryInput],
@@ -576,17 +603,18 @@ class LocalBlackboardAdapter(BlackboardAdapter):
         priority: SignalPriority = "medium",
         origin_entry: Optional[str] = None,
     ) -> AddSignalResult:
-        raw = self._require_raw(blackboard_id)
-        sig, deduped = self._add_signal_internal(
-            raw,
-            signal_type,
-            content,
-            priority,
-            origin_entry=origin_entry or "",
-        )
-        if not deduped:
-            self._save_raw(raw)
-        return AddSignalResult(signal=sig, deduped=deduped, summary=_compute_summary(raw))
+        with self._board_lock(blackboard_id):
+            raw = self._require_raw(blackboard_id)
+            sig, deduped = self._add_signal_internal(
+                raw,
+                signal_type,
+                content,
+                priority,
+                origin_entry=origin_entry or "",
+            )
+            if not deduped:
+                self._save_raw(raw)
+            return AddSignalResult(signal=sig, deduped=deduped, summary=_compute_summary(raw))
 
     async def search(
         self,
@@ -723,26 +751,27 @@ class LocalBlackboardAdapter(BlackboardAdapter):
         doc_id: str,
         sections: Optional[List[str]] = None,
     ) -> Document:
-        raw = self._require_raw(blackboard_id)
-        target = next((d for d in raw.get("documents", []) if d.get("id") == doc_id), None)
-        if target is None:
-            raise BlackboardError(f"Document '{doc_id}' not found in '{blackboard_id}'.", code="not_found")
-        if sections is not None:
-            read_list = list(target.get("sections_read") or [])
-            for s in sections:
-                if s not in read_list:
-                    read_list.append(s)
-            target["sections_read"] = read_list
-            all_secs = target.get("sections") or []
-            if all_secs and all(s in read_list for s in all_secs):
+        with self._board_lock(blackboard_id):
+            raw = self._require_raw(blackboard_id)
+            target = next((d for d in raw.get("documents", []) if d.get("id") == doc_id), None)
+            if target is None:
+                raise BlackboardError(f"Document '{doc_id}' not found in '{blackboard_id}'.", code="not_found")
+            if sections is not None:
+                read_list = list(target.get("sections_read") or [])
+                for s in sections:
+                    if s not in read_list:
+                        read_list.append(s)
+                target["sections_read"] = read_list
+                all_secs = target.get("sections") or []
+                if all_secs and all(s in read_list for s in all_secs):
+                    target["read_status"] = "fully_read"
+                elif read_list:
+                    target["read_status"] = "partially_read"
+            else:
+                target["sections_read"] = list(target.get("sections") or [])
                 target["read_status"] = "fully_read"
-            elif read_list:
-                target["read_status"] = "partially_read"
-        else:
-            target["sections_read"] = list(target.get("sections") or [])
-            target["read_status"] = "fully_read"
-        self._save_raw(raw)
-        return Document.from_mcp_dict(target)
+            self._save_raw(raw)
+            return Document.from_mcp_dict(target)
 
     async def iterate(
         self,
@@ -750,22 +779,23 @@ class LocalBlackboardAdapter(BlackboardAdapter):
         *,
         expire_stale: bool = True,
     ) -> IterateResult:
-        raw = self._require_raw(blackboard_id)
-        raw["iteration"] = int(raw.get("iteration", 0)) + 1
-        expired: List[Signal] = []
-        if expire_stale:
-            threshold = raw["iteration"] - 3
-            for s in raw.get("signals", []):
-                if (
-                    s.get("status", "open") == "open"
-                    and s.get("priority") in ("low", "medium")
-                    and int(s.get("iteration_created", 0)) < threshold
-                ):
-                    s["status"] = "expired"
-                    expired.append(Signal.from_mcp_dict(s))
-        self._save_raw(raw)
-        return IterateResult(
-            iteration=int(raw["iteration"]),
-            expired_signals=expired,
-            summary=_compute_summary(raw),
-        )
+        with self._board_lock(blackboard_id):
+            raw = self._require_raw(blackboard_id)
+            raw["iteration"] = int(raw.get("iteration", 0)) + 1
+            expired: List[Signal] = []
+            if expire_stale:
+                threshold = raw["iteration"] - 3
+                for s in raw.get("signals", []):
+                    if (
+                        s.get("status", "open") == "open"
+                        and s.get("priority") in ("low", "medium")
+                        and int(s.get("iteration_created", 0)) < threshold
+                    ):
+                        s["status"] = "expired"
+                        expired.append(Signal.from_mcp_dict(s))
+            self._save_raw(raw)
+            return IterateResult(
+                iteration=int(raw["iteration"]),
+                expired_signals=expired,
+                summary=_compute_summary(raw),
+            )

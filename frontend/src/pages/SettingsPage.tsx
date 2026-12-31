@@ -4,6 +4,7 @@ import {
   Database,
   ExternalLink,
   GitCompare,
+  Info,
   Layers,
   Loader2,
   RefreshCw,
@@ -12,7 +13,7 @@ import {
 } from 'lucide-react';
 import { useRepo } from '../hooks/useRepoContext';
 import { api } from '../services/api';
-import type { CompareResponse, IrysConnectionState } from '../types';
+import type { BlackboardStatusResponse, CompareResponse, IrysConnectionState } from '../types';
 import {
   Badge,
   Button,
@@ -43,6 +44,7 @@ export function SettingsPage() {
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [swarmState, setSwarmState] = useState<Record<string, unknown> | null>(null);
+  const [supabaseStatus, setSupabaseStatus] = useState<BlackboardStatusResponse['supabase'] | null>(null);
 
   // Provider comparison state
   const [compareQuestion, setCompareQuestion] = useState(
@@ -56,7 +58,10 @@ export function SettingsPage() {
     setRefreshing(true);
     setError(null);
     try {
-      await refreshIntegrations();
+      await Promise.all([
+        refreshIntegrations(),
+        api.getSupabaseStatus().then(setSupabaseStatus).catch(() => {}),
+      ]);
       if (analysis) {
         const st = await api.getSwarmState(repoUrl || analysis.metadata.url);
         setSwarmState(st);
@@ -88,6 +93,10 @@ export function SettingsPage() {
   };
 
   useEffect(() => {
+    api.getSupabaseStatus().then(setSupabaseStatus).catch(() => {});
+  }, []);
+
+  useEffect(() => {
     if (analysis) {
       api
         .getSwarmState(repoUrl || analysis.metadata.url)
@@ -104,6 +113,27 @@ export function SettingsPage() {
   const irysDetails = integrations?.irys_details;
   const irysState = integrations?.irys_connection_state || 'not_configured';
   const irysLabel = integrations?.irys_connection_state_label || 'Not configured';
+  const hostedIrysOptional = irysState === 'not_configured' && irysDetails?.hosted_irys_optional !== false;
+  const activeAiRoute = irysDetails?.active_ai_route || (integrations?.provider_mode === 'live_llm' ? integrations.provider_label : null);
+
+  const supabaseVerifiedRW = supabaseStatus?.status === 'connected_read_write_verified';
+  const supabaseVerifiedR = supabaseStatus?.status === 'connected_read_verified';
+  const persistentTitle = supabaseVerifiedRW
+    ? 'Supabase Connected'
+    : supabaseVerifiedR
+      ? 'Supabase Read Verified'
+      : integrations?.supabase_configured
+        ? supabaseStatus?.status === 'schema_missing'
+          ? 'Supabase Schema Missing'
+          : 'Supabase Configured'
+        : 'Disk JSON Blackboard Active';
+  const persistentSubtitle = supabaseVerifiedRW
+    ? 'Cloud sync active and verified across all 3 tables.'
+    : supabaseVerifiedR
+      ? 'All 3 tables readable; write verification pending or restricted.'
+      : integrations?.supabase_configured && supabaseStatus?.status !== 'schema_missing'
+        ? 'Credentials detected — verify live read/write access in the Supabase card below.'
+        : null;
 
   return (
     <div className="space-y-5">
@@ -165,16 +195,20 @@ export function SettingsPage() {
         <Card className="p-4">
           <div className="flex items-center justify-between">
             <span className="text-xs font-medium text-[#8b949e]">Persistent State</span>
-            <Badge tone={integrations?.supabase_configured ? 'success' : 'accent'}>
+            <Badge tone={supabaseVerifiedRW ? 'success' : 'accent'}>
               <Database className="h-3 w-3" />
               {integrations?.state_backend === 'supabase' ? 'Supabase' : 'Local Blackboard'}
             </Badge>
           </div>
-          <p className="mt-2 text-sm font-semibold text-[#e6edf3]">
-            {integrations?.supabase_configured ? 'Supabase Connected' : 'Disk JSON Blackboard Active'}
-          </p>
+          <p className="mt-2 text-sm font-semibold text-[#e6edf3]">{persistentTitle}</p>
           <p className="mt-1 text-xs text-[#8b949e]">
-            Run <code className="font-mono">backend/supabase_schema.sql</code> to enable cloud sync.
+            {persistentSubtitle ? (
+              persistentSubtitle
+            ) : (
+              <>
+                Run <code className="font-mono">backend/supabase_schema.sql</code> to enable cloud sync.
+              </>
+            )}
           </p>
         </Card>
       </div>
@@ -190,15 +224,25 @@ export function SettingsPage() {
               Irys AI &amp; Stateful Swarms Integration Panel
             </span>
           }
-          subtitle="Backend-only configuration · Official endpoints required before connecting"
+          subtitle={
+            activeAiRoute
+              ? `Active AI route: ${activeAiRoute} · Hosted Irys AI is optional and non-blocking`
+              : 'Backend-only configuration · Hosted Irys AI is optional until official endpoints are verified'
+          }
           action={
-            <Badge tone={irysStateTone(irysState)}>
+            <Badge tone={hostedIrysOptional ? (activeAiRoute ? 'accent' : 'default') : irysStateTone(irysState)}>
               {irysState === 'connected' ? (
                 <CheckCircle2 className="h-3 w-3" />
+              ) : hostedIrysOptional ? (
+                <Info className="h-3 w-3" />
               ) : (
                 <TriangleAlert className="h-3 w-3" />
               )}
-              {irysLabel}
+              {hostedIrysOptional
+                ? activeAiRoute
+                  ? `Hosted API optional · Using ${activeAiRoute}`
+                  : 'Optional · Not configured'
+                : irysLabel}
             </Badge>
           }
         />
@@ -233,10 +277,10 @@ export function SettingsPage() {
 
           {/* Connection states legend */}
           <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-            <span className="mr-1 text-[#8b949e]">States:</span>
+            <span className="mr-1 text-[#8b949e]">Hosted Irys AI state:</span>
             {(
               [
-                ['not_configured', 'Not configured'],
+                ['not_configured', 'Not configured (optional)'],
                 ['awaiting_access', 'Awaiting access'],
                 ['configured', 'Configured'],
                 ['connected', 'Connected'],
@@ -256,24 +300,38 @@ export function SettingsPage() {
           {/* Prepared RepoMind Irys Use Cases */}
           {irysDetails?.use_cases && irysDetails.use_cases.length > 0 && (
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
-              {irysDetails.use_cases.map((uc) => (
-                <div
-                  key={uc.id}
-                  className="rounded-md border border-[#30363d] bg-[#0d1117] p-3"
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <span className="font-semibold text-[#e6edf3]">{uc.title}</span>
+              {irysDetails.use_cases.map((uc) => {
+                const isActive =
+                  uc.status === 'active_local_blackboard' ||
+                  uc.routing_status === 'active_provider' ||
+                  uc.routing_status === 'active_swarms_gemini';
+                const badgeTone = isActive
+                  ? 'success'
+                  : uc.routing_status === 'pending_api'
+                    ? 'warning'
+                    : 'default';
+                const badgeLabel =
+                  uc.routing_label ||
+                  (uc.status === 'active_local_blackboard'
+                    ? 'Active (local blackboard)'
+                    : hostedIrysOptional
+                      ? 'Local engine · Hosted API optional'
+                      : 'Interface ready · Pending API');
+                return (
+                  <div
+                    key={uc.id}
+                    className="rounded-md border border-[#30363d] bg-[#0d1117] p-3"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <span className="font-semibold text-[#e6edf3]">{uc.title}</span>
+                    </div>
+                    <p className="mt-1 text-[11px] text-[#8b949e]">{uc.description}</p>
+                    <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                      <Badge tone={badgeTone}>{badgeLabel}</Badge>
+                    </div>
                   </div>
-                  <p className="mt-1 text-[11px] text-[#8b949e]">{uc.description}</p>
-                  <div className="mt-2">
-                    <Badge tone={uc.status === 'active_local_blackboard' ? 'success' : 'warning'}>
-                      {uc.status === 'active_local_blackboard'
-                        ? 'Active (local blackboard)'
-                        : 'Interface ready · Pending API'}
-                    </Badge>
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
 
@@ -291,9 +349,9 @@ export function SettingsPage() {
               </ul>
             </div>
             <div className="rounded-md border border-[#30363d] bg-[#0d1117] p-3">
-              <div className="flex items-center gap-1.5 font-semibold text-[#e3b341]">
+              <div className="flex items-center gap-1.5 font-semibold text-[#8b949e]">
                 <ShieldCheck className="h-3.5 w-3.5" />
-                Pending Official Requirements
+                Optional · Hosted Irys AI Requirements
               </div>
               <ul className="mt-1.5 list-disc space-y-1 pl-4 text-[#8b949e]">
                 {(irysDetails?.pending_requirements || [
@@ -464,7 +522,9 @@ export function SettingsPage() {
                           : 'default'
                 }
               >
-                {p.status.replace(/_/g, ' ')}
+                {p.id === 'irys' && p.status === 'not_configured'
+                  ? 'optional · not configured'
+                  : p.status.replace(/_/g, ' ')}
               </Badge>
             </div>
           ))}

@@ -2,14 +2,36 @@ services:
   - type: web
     name: repomind-api
     runtime: python
+    plan: free
     buildCommand: pip install -r requirements.txt
     startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
     healthCheckPath: /api/health
+    autoDeploy: true
     envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.8
       - key: APP_ENV
         value: production
+      - key: REPO_MIND_MODE
+        value: deployed
       - key: AI_PROVIDER
         value: local
+      - key: AI_BASE_URL
+        value: https://api.openai.com/v1
+      - key: AI_MODEL
+        value: gpt-4o-mini
+      - key: GEMINI_MODEL
+        value: gemini-2.0-flash
+      - key: BLACKBOARD_MCP_ENABLED
+        value: "false"
+      - key: IRYS_SWARMS_ENABLED
+        value: "false"
+      - key: IRYS_PROTOCOL_VERIFIED
+        value: "false"
+      - key: API_RATE_LIMIT_PER_MIN
+        value: "60"
+      - key: API_AUTH_TOKEN
+        sync: false
       - key: ALLOWED_ORIGINS
         sync: false
       - key: GITHUB_TOKEN
@@ -21,6 +43,8 @@ services:
       - key: IRYS_API_KEY
         sync: false
       - key: IRYS_API_BASE_URL
+        sync: false
+      - key: IRYS_MODEL
         sync: false
       - key: SUPABASE_URL
         sync: false
