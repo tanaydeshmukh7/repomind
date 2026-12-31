@@ -13,7 +13,7 @@
       "destination": "/api/proxy?__repomind_path=/api/$1"
     },
     {
-      "source": "/(.*)",
+      "source": "/((?!api/).*)",
       "destination": "/index.html"
     }
   ],
